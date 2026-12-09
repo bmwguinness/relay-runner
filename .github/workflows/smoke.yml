@@ -1,0 +1,44 @@
+name: smoke
+# Dispatch only: forks and pull requests cannot start it. No secrets are read.
+# Proves a free GitHub-hosted run and records placement; logs carry only the run tag.
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Opaque run tag (letters, digits, dash)"
+        required: true
+permissions:
+  contents: read
+concurrency:
+  group: relay-${{ github.workflow }}
+  cancel-in-progress: false
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Validate tag
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          case "$TAG" in (*[!A-Za-z0-9-]*|"") echo "bad tag"; exit 1;; esac
+          [ ${#TAG} -le 40 ] || { echo "bad tag"; exit 1; }
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Placement receipt
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY' > receipt.json
+          import json, os, platform
+          print(json.dumps({"tag": os.environ["TAG"], "runner_name": os.environ.get("RUNNER_NAME"),
+                            "runner_env": os.environ.get("RUNNER_ENVIRONMENT"), "os": platform.platform(),
+                            "cpus": os.cpu_count(), "run_id": os.environ["GITHUB_RUN_ID"]}))
+          PY
+          cat receipt.json
+      - uses: actions/upload-artifact@v4
+        with:
+          name: receipt-${{ inputs.tag }}
+          path: receipt.json
+          retention-days: 7
