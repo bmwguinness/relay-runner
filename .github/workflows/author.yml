@@ -1,0 +1,337 @@
+name: author
+# Step 1-2 of Smart Cloak 100% cloud (cloak-v2 #1691 / #1694). Runs cloak-v2's author lane on a free GitHub-hosted runner.
+#
+# THIS REPO IS PUBLIC. Everything a step prints, and every artifact, can be read by anyone. So:
+#   - dispatch only: no push, pull_request, pull_request_target, schedule or fork trigger can start it
+#   - permissions: {} (the built-in token gets nothing; cloak-v2 is reached with SSH deploy keys, never a GitHub token)
+#   - base_ref is pinned: only 'main' or a full 40-hex commit that is an ancestor of cloak-v2 main is accepted, and it is
+#     resolved to a commit id before any secret-bearing step. A branch someone else controls is never executed here.
+#   - the lane's output goes to a file on the runner and is never printed; the only line printed is a scrubbed status
+#     (exit code and counts), passed through gitleaks and a deny-list first
+#   - no code, diffs, prompts, file names or job text ever reach the log
+#   - the write key exists only in the separate 'push' job. That job runs no lane code: it gets at most one patch file from
+#     the author job (encrypted, because the artifacts of a public repo are world readable), vets it, applies it in a fresh
+#     clone with hooks and repo config off, and pushes only the branch relay-author/<run id>. Without the write key or the
+#     passphrase, a lane's file changes are discarded.
+# Secrets (names only; values live in this repo's Actions secrets):
+#   required: CLOAK_V2_DEPLOY_KEY            read-only deploy key of bmwguinness/cloak-v2 (SSH private key)
+#             CONDUCTOR_URL                  the Conductor Worker URL
+#             CONDUCTOR_RELAY_WORKER_TOKEN   relay-runner's own Conductor worker token (optional Worker secret on the Conductor,
+#                                            default off). Passed to the lane as the env var CONDUCTOR_WORKER_TOKEN it expects.
+#   push job: CLOAK_V2_PUSH_KEY              write deploy key of bmwguinness/cloak-v2 (SSH private key)
+#             RELAY_PATCH_PASSPHRASE         random passphrase for the one-run patch hand-over between the two jobs
+#   optional lane keys: the lane API keys cloak-v2's workers.yml passes to the author lane (a lane with no key is not offered)
+# If a required secret is missing the first step fails with a generic message and nothing else runs.
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "A job id, a comma-separated list of job ids, or 'fence' (lease from cloak-v2's roster file)"
+        required: true
+      base_ref:
+        description: "cloak-v2 'main' or a full 40-hex commit on main to run the lane from"
+        required: true
+      lane:
+        description: "Author lane id(s), comma-separated (empty: every lane with its key set)"
+        required: false
+        default: ""
+      lane_jobs:
+        description: "Optional JSON budget {lane id: jobs}; when given, each lane takes exactly its planned jobs"
+        required: false
+        default: ""
+      max_jobs:
+        description: "Jobs before the worker stops (1 to 20)"
+        required: false
+        default: "1"
+      minutes:
+        description: "Minutes before the worker takes no new job (1 to 30)"
+        required: false
+        default: "10"
+permissions: {}
+concurrency:
+  group: relay-author-${{ github.run_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash --noprofile --norc -e -o pipefail {0}
+jobs:
+  author:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions: {}
+    outputs:
+      patch: ${{ steps.pack.outputs.patch }}
+    steps:
+      - name: Check configuration and inputs (fail closed)
+        env:
+          K1: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          K2: ${{ secrets.CONDUCTOR_URL }}
+          K3: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          BASE_REF: ${{ inputs.base_ref }}
+          LANE: ${{ inputs.lane }}
+          LANE_JOBS: ${{ inputs.lane_jobs }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          MINUTES: ${{ inputs.minutes }}
+        run: |
+          set +x
+          if [ -z "$K1" ] || [ -z "$K2" ] || [ -z "$K3" ]; then
+            echo "relay author: not configured"; exit 1
+          fi
+          # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
+          bad() { echo "relay author: bad input"; exit 1; }
+          p_job='^(fence|[0-9]+(,[0-9]+){0,19})$'
+          p_ref='^(main|[0-9a-f]{40})$'
+          p_lane='^[a-z0-9._,-]{1,300}$'
+          p_budget='^[0-9a-z._,:{}" -]{1,600}$'
+          p_max='^([1-9]|1[0-9]|20)$'
+          p_min='^([1-9]|[12][0-9]|30)$'
+          [[ $JOB_ID =~ $p_job ]] || bad
+          [[ $BASE_REF =~ $p_ref ]] || bad
+          [ -z "$LANE" ] || [[ $LANE =~ $p_lane ]] || bad
+          [ -z "$LANE_JOBS" ] || [[ $LANE_JOBS =~ $p_budget ]] || bad
+          [[ $MAX_JOBS =~ $p_max ]] || bad
+          [[ $MINUTES =~ $p_min ]] || bad
+          # the conductor host name is not a secret value GitHub knows to mask on its own once it is split up
+          h=$(printf '%s' "$K2" | sed -E 's#^[a-z]+://##; s#/.*$##')
+          [ -n "$h" ] && echo "::add-mask::$h"
+          echo "relay author: configured"
+      - name: Check out cloak-v2 at a pinned commit (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          # GitHub's published ed25519 host key, pinned by fingerprint (no trust on first use)
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay author: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              # a full commit id that exists in cloak-v2's main history, and nothing else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha"
+          } >/dev/null 2>&1 || { echo "relay author: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          echo "relay author: checked out"
+      - name: Run the author lane (output stays on the runner)
+        env:
+          CONDUCTOR_URL: ${{ secrets.CONDUCTOR_URL }}
+          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          LANE: ${{ inputs.lane }}
+          LANE_JOBS: ${{ inputs.lane_jobs }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          MINUTES: ${{ inputs.minutes }}
+          # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GEMINI_V2_API_KEY: ${{ secrets.GEMINI_V2_API_KEY }}
+          GEMINI_DECISIONS_API_KEY: ${{ secrets.GEMINI_DECISIONS_API_KEY }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
+          NABH_API_KEY: ${{ secrets.NABH_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          OVH_AI_ENDPOINTS_ACCESS_TOKEN: ${{ secrets.OVH_AI_ENDPOINTS_ACCESS_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY \
+                   ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY \
+                   OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            eval "val=\${$v}"; [ -n "$val" ] && echo "::add-mask::$val"
+          done
+          python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
+            || { echo "relay author: setup failed"; exit 1; }
+          cd "$d/src"
+          # an array: the budget JSON (it may hold spaces) stays one argument, and every value stays one word
+          args=(--role author --source . --max-jobs "$MAX_JOBS" --minutes "$MINUTES")
+          if [ -n "$LANE" ]; then args+=("--lanes=$LANE"); fi
+          if [ -n "$LANE_JOBS" ]; then args+=("--lane-jobs=$LANE_JOBS"); fi
+          if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
+          set +e
+          "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" > "$d/lane.out" 2>&1
+          rc=$?
+          set -e
+          lines=$(wc -l < "$d/lane.out" | tr -d ' ')
+          echo "$rc" > "$d/lane.rc"
+          printf 'relay author: lane exit=%s output_lines=%s\n' "$rc" "$lines" > "$d/status.txt"
+          # Anything printed from here on is this one line, after gitleaks and the deny-list.
+          # gitleaks also scans the whole lane output, only to say whether a leak was found (never what).
+          echo "relay author: lane finished"
+      - name: Scrubbed status (gitleaks plus deny-list; prints one line)
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          v=8.24.2
+          curl -fsSL -o "$d/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" >/dev/null 2>&1 \
+            && echo "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e  $d/gl.tgz" | sha256sum -c --quiet - >/dev/null 2>&1 \
+            && tar -xzf "$d/gl.tgz" -C "$d" gitleaks >/dev/null 2>&1 \
+            || { echo "relay author: status withheld (scanner unavailable)"; exit 0; }
+          leak=clean
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/lane.out" >/dev/null 2>&1 || leak=flagged
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay author: status withheld"; exit 0; }
+          line=$(cat "$d/status.txt")
+          # deny-list: the line may only be the fixed shape; anything else (paths, file names, diff or key markers) is withheld
+          if printf '%s' "$line" | grep -Eq '^relay author: lane exit=[0-9]{1,3} output_lines=[0-9]{1,7}$'; then
+            echo "$line leak_scan=$leak"
+          else
+            echo "relay author: status withheld"
+          fi
+      - name: Hand over file changes, if any (one encrypted patch file; no write key in this job)
+        id: pack
+        env:
+          PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+          PUSH_CONFIGURED: ${{ secrets.CLOAK_V2_PUSH_KEY != '' && 'yes' || 'no' }}
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          echo "patch=no" >> "$GITHUB_OUTPUT"
+          cd "$d/src"
+          if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
+            echo "relay author: no file changes"; exit 0
+          fi
+          # fail closed: not configured, too big, or anything odd means the changes are simply discarded
+          if [ -z "$PASS" ] || [ "$PUSH_CONFIGURED" != "yes" ]; then
+            echo "relay author: file changes discarded (patch hand-over not configured)"; exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/handover"
+          {
+            git add -A &&
+            git diff --cached --binary --no-ext-diff --no-textconv HEAD > "$d/patch" &&
+            [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] &&
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$RUNNER_TEMP/handover/patch.enc"
+          } >/dev/null 2>&1 || { echo "relay author: file changes discarded"; exit 0; }
+          echo "patch=yes" >> "$GITHUB_OUTPUT"
+          echo "relay author: file changes handed over"
+      - name: Upload the encrypted patch (one file, kept one day)
+        if: ${{ steps.pack.outputs.patch == 'yes' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: relay-patch-${{ github.run_id }}
+          path: ${{ runner.temp }}/handover/patch.enc
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail the run when the lane failed (no detail)
+        run: |
+          set +x
+          rc=$(cat "$RUNNER_TEMP/relay/lane.rc" 2>/dev/null || echo 1)
+          [ "$rc" = "0" ] || { echo "relay author: lane did not finish cleanly"; exit 1; }
+      - name: Remove everything on the runner
+        if: always()
+        run: |
+          set +x
+          shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/relay" "$RUNNER_TEMP/handover"
+  push:
+    # A separate job on a separate runner: it never runs lane code, and nothing the lane wrote (env files, hooks, config,
+    # PATH) can reach the write key. It only decrypts, vets and applies a patch file, then pushes a branch.
+    needs: author
+    if: ${{ always() && needs.author.outputs.patch == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - name: Check configuration (fail closed)
+        env:
+          K1: ${{ secrets.CLOAK_V2_PUSH_KEY }}
+          K2: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          p_ref='^(main|[0-9a-f]{40})$'
+          if [ -z "$K1" ] || [ -z "$K2" ] || ! [[ $BASE_REF =~ $p_ref ]]; then
+            echo "relay author: not configured"; exit 1
+          fi
+          echo "relay author: push configured"
+      - name: Download the encrypted patch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: relay-patch-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+      - name: Decrypt, vet, apply in a fresh clone and push the patch branch
+        env:
+          PUSH_KEY: ${{ secrets.CLOAK_V2_PUSH_KEY }}
+          PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          # no repo-local or user-level git config, no hooks, no fsmonitor, on every git command here
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false "$@"; }
+          d="$RUNNER_TEMP/push"; mkdir -p "$d"
+          cleanup() { shred -u "$d/pk" 2>/dev/null || rm -f "$d/pk"; rm -rf "$d/src" "$d/patch"; }
+          fail() { cleanup; echo "relay author: patch not pushed"; exit 1; }
+          trap cleanup EXIT
+          # 1. exactly one encrypted file of a sane size, decrypted to a plain patch outside any repo
+          set -- "$RUNNER_TEMP"/in/*
+          [ "$#" -eq 1 ] && [ -f "$1" ] && [ "$(wc -c < "$1")" -le 3000000 ] || fail
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$1" -out "$d/patch" >/dev/null 2>&1 || fail
+          [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] || fail
+          # 2. vet the patch as data before any git command reads it into a work tree
+          mkdir "$d/vet" && cd "$d/vet" && g init --quiet . >/dev/null 2>&1 || fail
+          g apply --numstat -z "$d/patch" > "$d/numstat" 2>/dev/null || fail
+          g apply --summary "$d/patch" > "$d/summary" 2>/dev/null || fail
+          python3 - "$d/numstat" "$d/summary" <<'PY' || fail
+          import re, sys
+          raw = open(sys.argv[1], 'rb').read().split(b'\0')
+          summary = open(sys.argv[2], 'rb').read().decode('utf-8', 'replace')
+          if re.search(r'(^|\s)(rename|copy)\s', summary) or re.search(r'120000|160000', summary):
+              sys.exit(1)   # no renames/copies, symlinks or submodules
+          paths = []
+          for rec in raw:
+              if not rec:
+                  continue
+              parts = rec.split(b'\t', 2)
+              if len(parts) != 3 or not parts[2]:
+                  sys.exit(1)
+              paths.append(parts[2].decode('utf-8', 'surrogateescape'))
+          if not paths or len(paths) > 200:
+              sys.exit(1)
+          for p in paths:
+              low = p.lower()
+              comps = low.split('/')
+              if p.startswith('/') or '\\' in p or '\0' in p or any(c in ('', '.', '..') for c in comps):
+                  sys.exit(1)
+              if any(c in ('.git', 'git~1', '.gitmodules', '.gitattributes') or c.startswith('.git.') for c in comps):
+                  sys.exit(1)
+              if comps[0] == '.github':   # never a workflow, action or CODEOWNERS file on the pushed branch
+                  sys.exit(1)
+          PY
+          # 3. a fresh clone with the write key, resolved to the same pinned commit rules as the author job
+          printf '%s\n' "$PUSH_KEY" > "$d/pk"; chmod 600 "$d/pk"
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || fail
+          export GIT_SSH_COMMAND="ssh -i $d/pk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          br="relay-author/${GITHUB_RUN_ID}"
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha" &&
+            g apply --index --whitespace=nowarn "$d/patch" &&
+            g -c user.name="relay-runner" -c user.email="relay-runner@users.noreply.github.com" commit --quiet --no-verify -m "relay author patch ${GITHUB_RUN_ID}" &&
+            g push --quiet git@github.com:bmwguinness/cloak-v2.git "HEAD:refs/heads/$br"
+          } >/dev/null 2>&1 || fail
+          echo "relay author: patch branch pushed"
