@@ -158,20 +158,55 @@ jobs:
           python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
             || { echo "relay author: setup failed"; exit 1; }
           cd "$d/src"
-          # an array: the budget JSON (it may hold spaces) stays one argument, and every value stays one word
-          args=(--role author --source . --max-jobs "$MAX_JOBS" --minutes "$MINUTES")
-          if [ -n "$LANE" ]; then args+=("--lanes=$LANE"); fi
-          if [ -n "$LANE_JOBS" ]; then args+=("--lane-jobs=$LANE_JOBS"); fi
-          if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
-          set +e
-          "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" > "$d/lane.out" 2>&1
-          rc=$?
-          set -e
+          # The lane budget (--lane-jobs) is for a worker pinned to ONE lane: cloak-v2's workers.yml runs one matrix job
+          # per lane entry. The autopilot hands the relay the whole lane list plus the budget, so with a budget and several
+          # lane entries the relay runs one worker per entry, in parallel, each in its own git worktree of the same pinned
+          # commit. Each entry keeps its own planned jobs and the wall clock stays about one lane's minutes.
+          # The run fails when any entry fails; the scrubbed status shows the counts only.
+          run_one() {  # $1 = lane entry ('' = every lane with a key), $2 = work tree, $3 = output file, $4 = exit-code file
+            local args=(--role author --source . --max-jobs "$MAX_JOBS" --minutes "$MINUTES") r
+            if [ -n "$1" ]; then args+=("--lanes=$1"); fi
+            if [ -n "$LANE_JOBS" ]; then args+=("--lane-jobs=$LANE_JOBS"); fi
+            if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
+            set +e
+            ( cd "$2" && "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
+            r=$?
+            set -e
+            echo "$r" > "$4"
+          }
+          entries=()
+          if [ -n "$LANE_JOBS" ] && [ -n "$LANE" ]; then
+            IFS=, read -r -a raw <<< "$LANE"
+            for e in "${raw[@]}"; do [ -n "$e" ] && entries+=("$e"); done
+          fi
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          pids=()
+          if [ "${#entries[@]}" -gt 1 ]; then
+            i=0
+            for e in "${entries[@]}"; do
+              i=$((i+1))
+              git -C "$d/src" -c core.hooksPath=/dev/null worktree add --quiet --detach "$d/wt$i" HEAD >/dev/null 2>&1 \
+                || { echo "relay author: setup failed"; exit 1; }
+              run_one "$e" "$d/wt$i" "$d/lane.$i.out" "$d/lane.$i.rc" &
+              pids+=("$!")
+            done
+          else
+            i=1
+            run_one "$LANE" "$d/src" "$d/lane.1.out" "$d/lane.1.rc" &
+            pids+=("$!")
+          fi
+          for p in "${pids[@]}"; do wait "$p" || true; done
+          n=${#pids[@]}
+          : > "$d/lane.out"
+          rc=0; failed=0
+          for ((k=1; k<=n; k++)); do
+            cat "$d/lane.$k.out" >> "$d/lane.out" 2>/dev/null || true
+            r=$(cat "$d/lane.$k.rc" 2>/dev/null || echo 1)
+            if [ "$r" != "0" ]; then rc=1; failed=$((failed+1)); fi
+          done
           lines=$(wc -l < "$d/lane.out" | tr -d ' ')
           echo "$rc" > "$d/lane.rc"
-          printf 'relay author: lane exit=%s output_lines=%s\n' "$rc" "$lines" > "$d/status.txt"
-          # Anything printed from here on is this one line, after gitleaks and the deny-list.
-          # gitleaks also scans the whole lane output, only to say whether a leak was found (never what).
+          printf 'relay author: lane exit=%s output_lines=%s entries=%s failed=%s\n' "$rc" "$lines" "$n" "$failed" > "$d/status.txt"
           echo "relay author: lane finished"
       - name: Scrubbed status (gitleaks plus deny-list; prints one line)
         run: |
@@ -187,7 +222,7 @@ jobs:
           "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay author: status withheld"; exit 0; }
           line=$(cat "$d/status.txt")
           # deny-list: the line may only be the fixed shape; anything else (paths, file names, diff or key markers) is withheld
-          if printf '%s' "$line" | grep -Eq '^relay author: lane exit=[0-9]{1,3} output_lines=[0-9]{1,7}$'; then
+          if printf '%s' "$line" | grep -Eq '^relay author: lane exit=[0-9]{1,3} output_lines=[0-9]{1,7}( entries=[0-9]{1,3} failed=[0-9]{1,3})?$'; then
             echo "$line leak_scan=$leak"
           else
             echo "relay author: status withheld"
@@ -203,6 +238,16 @@ jobs:
           d="$RUNNER_TEMP/relay"
           echo "patch=no" >> "$GITHUB_OUTPUT"
           cd "$d/src"
+          # per-lane worktrees (when the run split the lane list): fold their tracked changes back into the checkout
+          for w in "$d"/wt*; do
+            [ -d "$w" ] || continue
+            git -C "$w" -c core.hooksPath=/dev/null add -A >/dev/null 2>&1 || true
+            git -C "$w" -c core.hooksPath=/dev/null diff --cached --binary --no-ext-diff --no-textconv HEAD > "$d/wt.patch" 2>/dev/null || : > "$d/wt.patch"
+            if [ -s "$d/wt.patch" ]; then
+              git -c core.hooksPath=/dev/null apply --binary --whitespace=nowarn "$d/wt.patch" >/dev/null 2>&1 \
+                || { echo "relay author: file changes discarded (lane worktrees conflict)"; exit 0; }
+            fi
+          done
           if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
             echo "relay author: no file changes"; exit 0
           fi
