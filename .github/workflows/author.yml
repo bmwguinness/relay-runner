@@ -210,6 +210,9 @@ jobs:
           # granted | empty[:reason] | refused:<http code>|step | error; the worst-first pick over all entries is shown.
           lease_outcome() {  # $1 = one entry's output file
             local f="$1" c
+            # The relay token can't read /v1/export, so the fence-extras note (HTTP 403) is expected noise, not the lease.
+            grep -v '^Fence extras could not be read' "$f" > "$f.lease" 2>/dev/null || true
+            f="$f.lease"
             if grep -Eq '^[0-9a-z-]+ on [a-z0-9._-]+' "$f" 2>/dev/null; then echo granted; return; fi
             c=$(grep -Eo 'HTTP 4[0-9]{2}' "$f" 2>/dev/null | head -n1 | grep -Eo '[0-9]{3}' || true)
             if [ -n "$c" ]; then echo "refused:$c"; return; fi
