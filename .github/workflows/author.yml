@@ -3,14 +3,15 @@ name: author
 #
 # THIS REPO IS PUBLIC. Everything a step prints, and every artifact, can be read by anyone. So:
 #   - dispatch only: no push, pull_request, pull_request_target, schedule or fork trigger can start it
-#   - permissions: {} (the built-in token gets nothing; cloak-v2 is reached with a deploy key and a push token)
+#   - permissions: {} (the built-in token gets nothing; cloak-v2 is reached with two SSH deploy keys: read-only and write)
 #   - no artifacts, no uploads, no caches
 #   - the lane's output goes to a file on the runner and is never printed; the only line printed is a scrubbed status
 #     (exit code and counts), passed through gitleaks and a deny-list first
 #   - no code, diffs, prompts, file names or job text ever reach the log
 # Secrets (names only; values live in this repo's Actions secrets):
 #   required: CLOAK_V2_DEPLOY_KEY   read-only deploy key of bmwguinness/cloak-v2 (SSH private key)
-#             CLOAK_V2_PUSH_TOKEN   fine-grained token, Contents: read and write on bmwguinness/cloak-v2 only
+#             CLOAK_V2_PUSH_KEY     write deploy key of bmwguinness/cloak-v2 (SSH private key), used only to push the
+#                                   patch branch relay-author/<run id>. No GitHub token is used anywhere in this workflow.
 #             CONDUCTOR_URL, CONDUCTOR_WORKER_TOKEN   the same two the cloak-v2 worker jobs use
 #   optional: the lane API keys cloak-v2's workers.yml passes to the author lane (a lane with no key is simply not offered)
 # If any required secret is missing the first step fails with a generic message and nothing else runs.
@@ -55,7 +56,7 @@ jobs:
       - name: Check configuration and inputs (fail closed)
         env:
           K1: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
-          K2: ${{ secrets.CLOAK_V2_PUSH_TOKEN }}
+          K2: ${{ secrets.CLOAK_V2_PUSH_KEY }}
           K3: ${{ secrets.CONDUCTOR_URL }}
           K4: ${{ secrets.CONDUCTOR_WORKER_TOKEN }}
           JOB_ID: ${{ inputs.job_id }}
@@ -171,13 +172,15 @@ jobs:
           else
             echo "relay author: status withheld"
           fi
-      - name: Push the patch branch to cloak-v2 (push token, only when the lane left changes)
+      - name: Push the patch branch to cloak-v2 (write deploy key over SSH, only when the lane left changes)
         env:
-          PUSH_TOKEN: ${{ secrets.CLOAK_V2_PUSH_TOKEN }}
+          PUSH_KEY: ${{ secrets.CLOAK_V2_PUSH_KEY }}
         run: |
           set +x
           d="$RUNNER_TEMP/relay"
-          echo "::add-mask::$PUSH_TOKEN"
+          umask 077
+          # fail closed: no write key, no push (and no fallback to any token)
+          [ -n "$PUSH_KEY" ] || { echo "relay author: not configured"; exit 1; }
           cd "$d/src"
           if [ -z "$(git status --porcelain 2>/dev/null)" ]; then
             echo "relay author: no patch branch to push"; exit 0
@@ -187,8 +190,11 @@ jobs:
             git -c user.name="relay-runner" -c user.email="relay-runner@users.noreply.github.com" checkout --quiet -b "$br" &&
             git add -A &&
             git -c user.name="relay-runner" -c user.email="relay-runner@users.noreply.github.com" commit --quiet -m "relay author patch ${GITHUB_RUN_ID}" &&
-            git -c credential.helper= push --quiet "https://x-access-token:${PUSH_TOKEN}@github.com/bmwguinness/cloak-v2.git" "HEAD:refs/heads/$br"
-          } >/dev/null 2>&1 || { echo "relay author: push failed"; exit 1; }
+            printf '%s\n' "$PUSH_KEY" > "$d/pk" && chmod 600 "$d/pk" &&
+            GIT_SSH_COMMAND="ssh -i $d/pk -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new -o BatchMode=yes -q" \
+              git -c credential.helper= push --quiet git@github.com:bmwguinness/cloak-v2.git "HEAD:refs/heads/$br"
+          } >/dev/null 2>&1 || { shred -u "$d/pk" 2>/dev/null || rm -f "$d/pk"; echo "relay author: push failed"; exit 1; }
+          shred -u "$d/pk" 2>/dev/null || rm -f "$d/pk"
           echo "relay author: patch branch pushed"
       - name: Fail the run when the lane failed (no detail)
         run: |
@@ -200,4 +206,5 @@ jobs:
         run: |
           set +x
           shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          shred -u "$RUNNER_TEMP/relay/pk" 2>/dev/null || true
           rm -rf "$RUNNER_TEMP/relay"
