@@ -169,7 +169,7 @@ jobs:
             if [ -n "$LANE_JOBS" ]; then args+=("--lane-jobs=$LANE_JOBS"); fi
             if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
             set +e
-            ( cd "$2" && "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
+            ( cd "$2" && env -u GITHUB_STEP_SUMMARY "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
             r=$?
             set -e
             echo "$r" > "$4"
