@@ -12,7 +12,9 @@ name: author
 #   required: CLOAK_V2_DEPLOY_KEY   read-only deploy key of bmwguinness/cloak-v2 (SSH private key)
 #             CLOAK_V2_PUSH_KEY     write deploy key of bmwguinness/cloak-v2 (SSH private key), used only to push the
 #                                   patch branch relay-author/<run id>. No GitHub token is used anywhere in this workflow.
-#             CONDUCTOR_URL, CONDUCTOR_WORKER_TOKEN   the same two the cloak-v2 worker jobs use
+#             CONDUCTOR_URL                         the Conductor Worker URL
+#             CONDUCTOR_RELAY_WORKER_TOKEN          relay-runner's own Conductor worker token (optional Worker secret on the
+#                                   Conductor, default off). Passed to the lane as the env var CONDUCTOR_WORKER_TOKEN it expects.
 #   optional: the lane API keys cloak-v2's workers.yml passes to the author lane (a lane with no key is simply not offered)
 # If any required secret is missing the first step fails with a generic message and nothing else runs.
 on:
@@ -58,7 +60,7 @@ jobs:
           K1: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
           K2: ${{ secrets.CLOAK_V2_PUSH_KEY }}
           K3: ${{ secrets.CONDUCTOR_URL }}
-          K4: ${{ secrets.CONDUCTOR_WORKER_TOKEN }}
+          K4: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
           JOB_ID: ${{ inputs.job_id }}
           BASE_REF: ${{ inputs.base_ref }}
           LANE: ${{ inputs.lane }}
@@ -107,7 +109,7 @@ jobs:
       - name: Run the author lane (output stays on the runner)
         env:
           CONDUCTOR_URL: ${{ secrets.CONDUCTOR_URL }}
-          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_WORKER_TOKEN }}
+          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
           JOB_ID: ${{ inputs.job_id }}
           LANE: ${{ inputs.lane }}
           LANE_JOBS: ${{ inputs.lane_jobs }}
