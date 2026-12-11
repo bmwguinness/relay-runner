@@ -180,7 +180,12 @@ jobs:
               if [ -z "$1" ]; then echo "relay author: key scope refused" > "$3"; echo 97 > "$4"; return 0; fi
               keep=$(cd "$2" && "$d/venv/bin/python" -B -c 'import sys,yaml
           from cloak_v2.providers import PROVIDERS
-          want=set(x for x in sys.argv[1].split(",") if x); ks=set(); seen=set()
+          from cloak_v2 import run_worker as _rw; shard_lane = _rw.shard_lane
+          import re
+          # shard entries (lane..2) look up the base lane keys; the original entry still goes to --lanes for budgets
+          raw=[x for x in sys.argv[1].split(",") if x]
+          all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",x) for x in raw) or sys.exit(1)
+          want=set(shard_lane(x) for x in raw); ks=set(); seen=set()
           for l in (yaml.safe_load(open("live-lanes.yaml")) or {}).get("lanes") or []:
               if not isinstance(l,dict) or l.get("id") not in want: continue
               seen.add(l.get("id"))
