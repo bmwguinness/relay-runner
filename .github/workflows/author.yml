@@ -152,6 +152,8 @@ jobs:
           {
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
+            # Frozen v1-source holds the pinned base_sha (5f9cdc7f) for most queued jobs; without it worker.py cannot read base files or run patch_fit/git-apply checks.
+            g fetch --quiet --no-tags origin refs/heads/v1-source:refs/remotes/origin/v1-source &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
             if [ "$BASE_REF" = "main" ]; then sha=$main
             else
@@ -174,6 +176,20 @@ jobs:
           SEALED: ${{ inputs.sealed }}
           # RELAY_HARDENING=on (repo variable, default off): per-lane key scoping that fails closed
           HARDEN: ${{ vars.RELAY_HARDENING }}
+          # Author quality & time-budget flags already live on cloak-v2 workers.yml (overrideable via relay-runner vars).
+          AUTHOR_EDIT_BLOCKS: ${{ vars.AUTHOR_EDIT_BLOCKS || 'on' }}
+          AUTHOR_EDIT_CONTINUE: ${{ vars.AUTHOR_EDIT_CONTINUE || 'on' }}
+          EDIT_BLOCKS_LOOSE_MATCH: ${{ vars.EDIT_BLOCKS_LOOSE_MATCH || 'on' }}
+          AUTHOR_DIFF_TOLERANT: ${{ vars.AUTHOR_DIFF_TOLERANT || '1' }}
+          AUTHOR_GIT_APPLY_CHECK: ${{ vars.AUTHOR_GIT_APPLY_CHECK || 'on' }}
+          AUTHOR_VALID_CHECKPOINT: ${{ vars.AUTHOR_VALID_CHECKPOINT || 'on' }}
+          AUTHOR_TIME_LEFT: ${{ vars.AUTHOR_TIME_LEFT || '1' }}
+          AUTHOR_STOP_NO_LANE_ERROR: ${{ vars.AUTHOR_STOP_NO_LANE_ERROR || '1' }}
+          AUTHOR_YIELD_SLOTS: ${{ vars.AUTHOR_YIELD_SLOTS || '1' }}
+          AUTHOR_NO_TIMEOUT_RETRY: ${{ vars.AUTHOR_NO_TIMEOUT_RETRY || 'on' }}
+          AUTHOR_STALL_BREAK: ${{ vars.AUTHOR_STALL_BREAK || 'on' }}
+          AUTHOR_JOB_SECONDS: ${{ vars.AUTHOR_JOB_SECONDS || '420' }}
+          AUTHOR_MIN_START_SECONDS: ${{ vars.AUTHOR_MIN_START_SECONDS || '240' }}
           # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_V2_API_KEY: ${{ secrets.GEMINI_V2_API_KEY }}
