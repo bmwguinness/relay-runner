@@ -1,0 +1,164 @@
+name: cleanup
+# Daily housekeeping for the PUBLIC bmwguinness/relay-runner repo (Smart Cloak 100% cloud, #1694).
+# Deletes completed workflow runs (and their logs/artifacts) plus stray expired artifacts older than
+# keep_hours (default 24h) so the public repo does not accumulate historical run metadata or artifacts.
+# Uses only the built-in GITHUB_TOKEN with actions: write; no secrets, no checkout, no code execution.
+# Prints fixed-shape counts only.
+on:
+  schedule:
+    - cron: "17 7 * * *"
+  workflow_dispatch:
+    inputs:
+      keep_hours:
+        description: "Keep runs and artifacts newer than this many hours (1 to 168)"
+        required: false
+        default: "24"
+
+permissions:
+  actions: write
+
+concurrency:
+  group: relay-cleanup
+  cancel-in-progress: false
+
+jobs:
+  cleanup:
+    # Flag: RELAY_CLEANUP (repo variable on relay-runner, unset/off = scheduled runs do nothing; manual dispatch still works).
+    if: github.event_name == 'workflow_dispatch' || vars.RELAY_CLEANUP == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Prune old completed runs and artifacts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SELF_RUN_ID: ${{ github.run_id }}
+          KEEP_HOURS_RAW: ${{ inputs.keep_hours || '24' }}
+        run: |
+          set -euo pipefail
+          set +x
+          python3 - <<'PY'
+          import datetime
+          import json
+          import os
+          import re
+          import subprocess
+          import sys
+
+          repo = os.environ.get("REPO", "").strip()
+          if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+              print("relay cleanup: bad repo")
+              sys.exit(1)
+
+          try:
+              self_id = int(os.environ.get("SELF_RUN_ID", "0"))
+          except ValueError:
+              self_id = 0
+
+          raw = os.environ.get("KEEP_HOURS_RAW", "24").strip() or "24"
+          if not re.fullmatch(r"\d+", raw) or not (1 <= int(raw) <= 168):
+              print("relay cleanup: invalid keep_hours")
+              sys.exit(1)
+          keep_hours = int(raw)
+
+          cutoff = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=keep_hours)
+          before = "&created=%3C" + cutoff.strftime("%Y-%m-%dT%H:%M:%SZ")  # only runs/artifacts older than the cutoff, so newer ones never fill page 1
+
+          def parse_ts(value):
+              if not value:
+                  return None
+              try:
+                  return datetime.datetime.fromisoformat(value.replace("Z", "+00:00"))
+              except ValueError:
+                  return None
+
+          def gh_api(method, path):
+              r = subprocess.run(
+                  ["gh", "api", "-X", method, path],
+                  capture_output=True,
+                  text=True,
+                  timeout=30,
+              )
+              return r.returncode, r.stdout
+
+          deleted_runs = 0
+          skipped_runs = 0
+          failed_runs = 0
+          seen_skipped = set()
+          failed_ids = set()
+          while True:
+              rc, out = gh_api("GET", f"/repos/{repo}/actions/runs?per_page=100&page=1{before}")
+              if rc != 0:
+                  print("relay cleanup: list runs failed")
+                  sys.exit(1)
+              runs = (json.loads(out or "{}")).get("workflow_runs") or []
+              batch = []
+              for run in runs:
+                  rid = int(run.get("id") or 0)
+                  status = run.get("status") or ""
+                  ts = parse_ts(run.get("created_at") or "")
+                  if rid <= 0 or rid == self_id or status != "completed" or ts is None or ts >= cutoff or rid in failed_ids:
+                      if rid not in seen_skipped:
+                          seen_skipped.add(rid)
+                          skipped_runs += 1
+                      continue
+                  batch.append(rid)
+              if not batch:
+                  break
+              for rid in batch:
+                  drc, _ = gh_api("DELETE", f"/repos/{repo}/actions/runs/{rid}")
+                  if drc == 0:
+                      deleted_runs += 1
+                  else:
+                      failed_runs += 1
+                      failed_ids.add(rid)
+              if len(failed_ids) >= len(batch) and all(r in failed_ids for r in batch):
+                  break
+
+          deleted_artifacts = 0
+          skipped_artifacts = 0
+          seen_arts = set()
+          failed_arts = set()
+          page = 1
+          while True:
+              rc, out = gh_api("GET", f"/repos/{repo}/actions/artifacts?per_page=100&page={page}")
+              if rc != 0:
+                  print("relay cleanup: list artifacts failed")
+                  sys.exit(1)
+              arts = (json.loads(out or "{}")).get("artifacts") or []
+              if not arts:
+                  break
+              batch = []
+              for art in arts:
+                  aid = int(art.get("id") or 0)
+                  ts = parse_ts(art.get("created_at") or "")
+                  if aid <= 0 or art.get("expired") or ts is None or ts >= cutoff or aid in failed_arts:
+                      if aid not in seen_arts:
+                          seen_arts.add(aid)
+                          skipped_artifacts += 1
+                      continue
+                  batch.append(aid)
+              if not batch:
+                  if len(arts) < 100:
+                      break
+                  page += 1
+                  continue
+              deleted_this_page = 0
+              for aid in batch:
+                  drc, _ = gh_api("DELETE", f"/repos/{repo}/actions/artifacts/{aid}")
+                  if drc == 0:
+                      deleted_artifacts += 1
+                      deleted_this_page += 1
+                  else:
+                      failed_arts.add(aid)
+              if deleted_this_page == 0:
+                  if len(arts) < 100:
+                      break
+                  page += 1
+
+          print(
+              f"relay cleanup: keep_hours={keep_hours} "
+              f"deleted_runs={deleted_runs} skipped_runs={skipped_runs} failed_runs={failed_runs} "
+              f"deleted_artifacts={deleted_artifacts} skipped_artifacts={skipped_artifacts}"
+          )
+          PY
