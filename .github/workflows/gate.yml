@@ -1,0 +1,599 @@
+name: gate
+# Smart Cloak 100% cloud (cloak-v2 #1694), cutover item c: runs cloak-v2's cloud QA GATE on free GitHub-hosted
+# runners, off VM2/VM3. Reference copy of .github/workflows/gate.yml in the PUBLIC repo bmwguinness/relay-runner.
+#
+# OFF BY DEFAULT: the prepare job runs only when relay-runner's repository variable RELAY_GATE is exactly 'on'.
+# Unset, empty or anything else skips it, so syncing this file changes nothing until that variable is flipped.
+#
+# THIS REPO IS PUBLIC. Strict isolation and privacy rules:
+#   - dispatch only; permissions: {} at workflow and job level; sealed-only dispatch (unsealed refused, fail closed)
+#   - base_ref is pinned (main or a full 40-hex commit on cloak-v2 main), resolved before any secret-bearing step
+#   - three separate jobs on separate runners:
+#       1) prepare: leases gate-ready jobs from Conductor (CONDUCTOR_RELAY_WORKER_TOKEN), encrypts gate-batch with
+#          RELAY_PATCH_PASSPHRASE + run-bound HMAC-SHA256 (domain 'prep'), uploads 1-day artifact; no lane/test code runs
+#       2) test: checks out cloak-v2 read-only, shreds deploy key, decrypts gate-batch in a separate step (so patch test
+#          code never sees RELAY_PATCH_PASSPHRASE or any token), runs `--role gate --phase test` with ZERO secrets, then
+#          in a separate step encrypts verdict batch with domain 'verdict' + run-bound HMAC-SHA256
+#       3) report: verifies domain 'verdict' HMAC + decrypts, reports verdicts to Conductor (CONDUCTOR_RELAY_WORKER_TOKEN)
+#   - all worker/test output stays on the runner; only fixed-shape scrubbed status lines are printed after gitleaks
+# Secrets (names only): CLOAK_V2_DEPLOY_KEY, CONDUCTOR_URL, CONDUCTOR_RELAY_WORKER_TOKEN, RELAY_DISPATCH_SEAL,
+#   RELAY_PATCH_PASSPHRASE. No LLM keys and no CLOAK_V2_PUSH_KEY.
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Must be empty (sealed-only dispatch)"
+        required: false
+        default: ""
+      base_ref:
+        description: "cloak-v2 'main' or a full 40-hex commit on main to run the gate from"
+        required: true
+      lane:
+        description: "Must be empty (gate takes no lanes; kept so sealed dispatch has the shared shape)"
+        required: false
+        default: ""
+      lane_jobs:
+        description: "Must be empty (gate takes no lane budget)"
+        required: false
+        default: ""
+      max_jobs:
+        description: "Jobs before prepare stops (1 to 20)"
+        required: false
+        default: "4"
+      minutes:
+        description: "Minutes before prepare stops (1 to 30)"
+        required: false
+        default: "15"
+      sealed:
+        description: "Opaque sealed dispatch (required; needs RELAY_DISPATCH_SEAL)"
+        required: false
+        default: ""
+permissions: {}
+concurrency:
+  group: relay-gate-${{ github.run_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash --noprofile --norc -e -o pipefail {0}
+jobs:
+  prepare:
+    # RELAY_GATE (relay-runner repository variable, default off): exactly 'on' runs the gate; anything else skips it
+    if: vars.RELAY_GATE == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    outputs:
+      ready: ${{ steps.pack.outputs.ready }}
+    steps:
+      - name: Check configuration and inputs (fail closed)
+        env:
+          K1: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          K2: ${{ secrets.CONDUCTOR_URL }}
+          K3: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+          K4: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+          JOB_ID: ${{ inputs.job_id }}
+          BASE_REF: ${{ inputs.base_ref }}
+          LANE: ${{ inputs.lane }}
+          LANE_JOBS: ${{ inputs.lane_jobs }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          MINUTES: ${{ inputs.minutes }}
+          SEALED: ${{ inputs.sealed }}
+          SEAL: ${{ secrets.RELAY_DISPATCH_SEAL }}
+        run: |
+          set +x
+          umask 077
+          if [ -z "$K1" ] || [ -z "$K2" ] || [ -z "$K3" ] || [ -z "$K4" ]; then
+            echo "relay gate: not configured"; exit 1
+          fi
+          open_sealed() {
+            [ -n "$SEAL" ] || return 1
+            SEAL="$SEAL" python3 -c 'import base64,hashlib,hmac,os,sys,subprocess,json,time
+          k=os.environ["SEAL"]; b=base64.b64decode(os.environ["SEALED"],validate=True); t,c=b[:32],b[32:]
+          len(c)>16 and hmac.compare_digest(t,hmac.new(hashlib.sha256(b"relay-seal:"+k.encode()).digest(),c,hashlib.sha256).digest()) or sys.exit(1)
+          p=subprocess.run(["openssl","enc","-d","-aes-256-cbc","-pbkdf2","-iter","100000","-pass","env:SEAL"],input=c,capture_output=True)
+          p.returncode==0 or sys.exit(1)
+          d=json.loads(p.stdout); isinstance(d,dict) or sys.exit(1)
+          int(d.get("exp",0))>time.time() and d.get("base_ref")==os.environ["BASE_REF"] or sys.exit(1)
+          v=[str(d.get(x) if d.get(x) is not None else "") for x in ("job_id","lane","lane_jobs","max_jobs","minutes")]
+          all("\n" not in x and "\0" not in x for x in v) or sys.exit(1)
+          sys.stdout.write("\n".join(v)+"\n")' > "$RUNNER_TEMP/sealed.txt" 2>/dev/null || return 1
+            { IFS= read -r JOB_ID; IFS= read -r LANE; IFS= read -r LANE_JOBS; IFS= read -r MAX_JOBS; IFS= read -r MINUTES; } < "$RUNNER_TEMP/sealed.txt" || return 1
+            rm -f "$RUNNER_TEMP/sealed.txt"
+          }
+          if [ -n "$SEALED" ]; then
+            [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay gate: bad input"; exit 1; }
+            [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay gate: bad input"; exit 1; }
+            open_sealed || { echo "relay gate: sealed dispatch refused"; exit 1; }
+          else
+            echo "relay gate: unsealed dispatch refused"; exit 1
+          fi
+          bad() { echo "relay gate: bad input"; exit 1; }
+          p_job='^[0-9]+(,[0-9]+){0,19}$'
+          p_ref='^(main|[0-9a-f]{40})$'
+          p_max='^([1-9]|1[0-9]|20)$'
+          p_min='^([1-9]|[12][0-9]|30)$'
+          [[ $JOB_ID =~ $p_job ]] || bad
+          [[ $BASE_REF =~ $p_ref ]] || bad
+          [ -z "$LANE" ] || bad
+          [ -z "$LANE_JOBS" ] || bad
+          [[ $MAX_JOBS =~ $p_max ]] || bad
+          [[ $MINUTES =~ $p_min ]] || bad
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf 'JOB_ID=%q\nMAX_JOBS=%q\nMINUTES=%q\n' "$JOB_ID" "$MAX_JOBS" "$MINUTES" > "$d/dispatch.env"
+          h=$(printf '%s' "$K2" | sed -E 's#^[a-z]+://##; s#/.*$##')
+          [ -n "$h" ] && echo "::add-mask::$h"
+          echo "relay gate: configured"
+      - name: Check out cloak-v2 at a pinned commit (read-only deploy key)
+        id: checkout
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay gate: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha"
+          } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          echo "relay gate: checked out"
+      - name: Prepare gate batch (output stays on the runner)
+        env:
+          CONDUCTOR_URL: ${{ secrets.CONDUCTOR_URL }}
+          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          . "$d/dispatch.env" || { echo "relay gate: sealed dispatch refused"; exit 1; }
+          for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN; do
+            eval "val=\${$v}"; [ -n "$val" ] && echo "::add-mask::$val"
+          done
+          python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
+            || { echo "relay gate: setup failed"; exit 1; }
+          mkdir -p "$d/gate-batch"
+          set +e
+          ( cd "$d/src" && env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH "$d/venv/bin/python" -B -m cloak_v2.run_worker \
+              --role gate --phase prepare --batch-dir "$d/gate-batch" --baselines baselines \
+              --max-jobs "$MAX_JOBS" --minutes "$MINUTES" --jobs "$JOB_ID" ) > "$d/prep.out" 2>&1
+          rc=$?
+          set -e
+          echo "$rc" > "$d/prep.rc"
+          lines=$(wc -l < "$d/prep.out" | tr -d ' ')
+          count=$(python3 -c 'import json,sys
+          try:
+              d=json.load(open(sys.argv[1]))
+              print(len(d.get("jobs") or []))
+          except Exception:
+              print(0)' "$d/gate-batch/manifest.json" 2>/dev/null || echo 0)
+          echo "$count" > "$d/prep.count"
+          printf 'relay gate: prepare exit=%s output_lines=%s leased=%s\n' "$rc" "$lines" "$count" > "$d/status.txt"
+          echo "relay gate: prepare finished"
+      - name: Scrubbed prepare status (gitleaks plus deny-list)
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          v=8.24.2
+          curl -fsSL -o "$d/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" >/dev/null 2>&1 \
+            && echo "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e  $d/gl.tgz" | sha256sum -c --quiet - >/dev/null 2>&1 \
+            && tar -xzf "$d/gl.tgz" -C "$d" gitleaks >/dev/null 2>&1 \
+            || { echo "relay gate: status withheld (scanner unavailable)"; exit 0; }
+          leak=clean
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/prep.out" >/dev/null 2>&1 || leak=flagged
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay gate: status withheld"; exit 0; }
+          line=$(cat "$d/status.txt")
+          if printf '%s' "$line" | grep -Eq '^relay gate: prepare exit=[0-9]{1,3} output_lines=[0-9]{1,7} leased=[0-9]{1,3}$'; then
+            echo "$line leak_scan=$leak"
+          else
+            echo "relay gate: status withheld"
+          fi
+      - name: Encrypt gate batch for test job
+        id: pack
+        env:
+          PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          echo "ready=no" >> "$GITHUB_OUTPUT"
+          count=$(cat "$d/prep.count" 2>/dev/null || echo 0)
+          [ "$count" -gt 0 ] 2>/dev/null || { echo "relay gate: no jobs ready"; exit 0; }
+          rm -rf "$RUNNER_TEMP/handover" && mkdir -p "$RUNNER_TEMP/handover"
+          {
+            python3 -c 'import os,sys,tarfile
+          root=os.path.realpath(sys.argv[1])
+          with tarfile.open(sys.argv[2],"w:gz") as tf:
+              for dp,dns,fns in os.walk(root,followlinks=False):
+                  dns[:] = [x for x in sorted(dns) if not os.path.islink(os.path.join(dp,x))]
+                  for fn in sorted(fns):
+                      fp=os.path.join(dp,fn)
+                      if os.path.islink(fp) or not os.path.isfile(fp): continue
+                      rel=os.path.relpath(fp,root)
+                      if rel.startswith("..") or os.path.isabs(rel): continue
+                      tf.add(fp,arcname=rel,recursive=False)' "$d/gate-batch" "$d/prep.tgz" &&
+            [ "$(wc -c < "$d/prep.tgz")" -le 10000000 ] &&
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/prep.tgz" -out "$d/prep.cbc" &&
+            python3 -c 'import hashlib,hmac,os,sys
+          k=hashlib.sha256(b"relay-gate-mac:"+os.environ["PASS"].encode()).digest(); c=open(sys.argv[1],"rb").read()
+          tag=hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":prep:"+c,hashlib.sha256).digest()
+          open(sys.argv[2],"wb").write(tag+c)' "$d/prep.cbc" "$RUNNER_TEMP/handover/prep.enc" &&
+            rm -f "$d/prep.tgz" "$d/prep.cbc" &&
+            openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out "$d/eph.key" &&
+            openssl pkey -in "$d/eph.key" -pubout -out "$RUNNER_TEMP/handover/eph.pub" &&
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/eph.key" -out "$d/eph.cbc" &&
+            python3 -c 'import hashlib,hmac,os,sys
+          k=hashlib.sha256(b"relay-gate-mac:"+os.environ["PASS"].encode()).digest(); c=open(sys.argv[1],"rb").read()
+          tag=hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":key:"+c,hashlib.sha256).digest()
+          open(sys.argv[2],"wb").write(tag+c)' "$d/eph.cbc" "$RUNNER_TEMP/handover/eph.enc" &&
+            rm -f "$d/eph.key" "$d/eph.cbc"
+          } >/dev/null 2>&1 || { echo "relay gate: batch hand-over failed"; exit 1; }
+          echo "ready=yes" >> "$GITHUB_OUTPUT"
+          echo "relay gate: batch handed over"
+      - name: Upload encrypted gate batch (kept one day)
+        if: ${{ steps.pack.outputs.ready == 'yes' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: relay-gate-prep-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/handover/prep.enc
+            ${{ runner.temp }}/handover/eph.pub
+          retention-days: 1
+          if-no-files-found: error
+      - name: Upload wrapped ephemeral gate key for report (kept one day)
+        if: ${{ steps.pack.outputs.ready == 'yes' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: relay-gate-key-${{ github.run_id }}
+          path: ${{ runner.temp }}/handover/eph.enc
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail when prepare failed (no detail)
+        run: |
+          set +x
+          rc=$(cat "$RUNNER_TEMP/relay/prep.rc" 2>/dev/null || echo 1)
+          [ "$rc" = "0" ] || { echo "relay gate: prepare did not finish cleanly"; exit 1; }
+      - name: Remove everything on the runner
+        if: always()
+        run: |
+          set +x
+          shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/relay" "$RUNNER_TEMP/handover"
+
+  test:
+    # Isolated test runner: ZERO Conductor tokens, ZERO LLM keys, ZERO push keys.
+    # Deploy key and passphrase are used only in their own steps and shredded/unexposed before untrusted patch tests run.
+    needs: prepare
+    if: ${{ needs.prepare.outputs.ready == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    outputs:
+      tested: ${{ steps.pack.outputs.tested }}
+    steps:
+      - name: Check out cloak-v2 at exact prepare commit (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] || { echo "relay gate: bad base"; exit 1; }
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay gate: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha"
+          } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
+          # Job bases live on v1-source (frozen 5f9cdc7), which a main-only clone does not contain.
+          {
+            g -C "$d/src" fetch --quiet --no-tags origin +refs/heads/v1-source:refs/remotes/origin/v1-source
+          } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          rm -f "$d/kh"
+          python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
+            || { echo "relay gate: setup failed"; exit 1; }
+          echo "relay gate: test checkout ready"
+      - name: Download encrypted gate batch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: relay-gate-prep-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+      - name: Verify HMAC and decrypt gate batch
+        env:
+          PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          mkdir -p "$d/gate-batch"
+          {
+            python3 -c 'import hashlib,hmac,os,sys
+          b=open(sys.argv[1],"rb").read(); len(b)>48 or sys.exit(1); tag,c=b[:32],b[32:]
+          k=hashlib.sha256(b"relay-gate-mac:"+os.environ["PASS"].encode()).digest()
+          want=hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":prep:"+c,hashlib.sha256).digest()
+          hmac.compare_digest(tag,want) or sys.exit(1); open(sys.argv[2],"wb").write(c)' "$RUNNER_TEMP/in/prep.enc" "$d/prep.cbc" &&
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/prep.cbc" -out "$d/prep.tgz" &&
+            python3 -c 'import os,sys,tarfile
+          root=os.path.realpath(sys.argv[2])
+          with tarfile.open(sys.argv[1],"r:gz") as tf:
+              for m in tf.getmembers():
+                  if not m.isfile() or m.issym() or m.islnk(): sys.exit(1)
+                  dest=os.path.realpath(os.path.join(root,m.name))
+                  if not (dest.startswith(root+os.sep)): sys.exit(1)
+                  os.makedirs(os.path.dirname(dest),exist_ok=True)
+                  with tf.extractfile(m) as src, open(dest,"wb") as dst:
+                      dst.write(src.read())' "$d/prep.tgz" "$d/gate-batch" &&
+            rm -f "$d/prep.cbc" "$d/prep.tgz" "$RUNNER_TEMP/in/prep.enc"
+          } >/dev/null 2>&1 || { echo "relay gate: batch decrypt failed"; exit 1; }
+          # Passphrase is step-scoped and gone before untrusted patch tests. Later steps use only eph.pub.
+          echo "relay gate: batch decrypted"
+      - name: Run gate tests (zero secrets in environment)
+        env:
+          GITHUB_TOKEN: ""
+          GATE_CONFIRM_NEW_FAILURES: ${{ vars.GATE_CONFIRM_NEW_FAILURES }}
+          GATE_PY_SUITE: ${{ vars.GATE_PY_SUITE || 'off' }}
+          GATE_DENY_AGENT_PATHS: ${{ vars.GATE_DENY_AGENT_PATHS || 'off' }}
+          GATE_SANDBOX_USER: gatebox
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          mkdir -p "$d/gate-work"
+          # Isolate untrusted patch tests under a dedicated unprivileged user; gate-batch stays 0700 owned by runner.
+          id -u gatebox >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /bin/bash gatebox
+          chmod 0711 "$RUNNER_TEMP" "$d"
+          chmod 0700 "$RUNNER_TEMP/in" "$d/gate-batch"
+          chmod -R a+rX "$d/src" "$d/venv"
+          chmod 0755 "$d/gate-work"
+          set +e
+          ( cd "$d/src" && env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH "$d/venv/bin/python" -B -m cloak_v2.run_worker \
+              --role gate --phase test --batch-dir "$d/gate-batch" --source "$d/src" --work "$d/gate-work" \
+              --baselines baselines ) > "$d/test.out" 2>&1
+          rc=$?
+          set -e
+          # Reap any detached test processes before verdict packing.
+          sudo pkill -9 -u gatebox 2>/dev/null || true
+          for _ in 1 2 3 4 5; do
+            pgrep -u gatebox >/dev/null 2>&1 || break
+            sudo pkill -9 -u gatebox 2>/dev/null || true
+            sleep 0.1
+          done
+          sudo userdel gatebox 2>/dev/null || true
+          echo "$rc" > "$d/test.rc"
+          lines=$(wc -l < "$d/test.out" | tr -d ' ')
+          printf 'relay gate: test exit=%s output_lines=%s\n' "$rc" "$lines" > "$d/status.txt"
+          echo "relay gate: test finished"
+      - name: Scrubbed test status (gitleaks plus deny-list)
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          v=8.24.2
+          curl -fsSL -o "$d/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" >/dev/null 2>&1 \
+            && echo "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e  $d/gl.tgz" | sha256sum -c --quiet - >/dev/null 2>&1 \
+            && tar -xzf "$d/gl.tgz" -C "$d" gitleaks >/dev/null 2>&1 \
+            || { echo "relay gate: status withheld (scanner unavailable)"; exit 0; }
+          leak=clean
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/test.out" >/dev/null 2>&1 || leak=flagged
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay gate: status withheld"; exit 0; }
+          line=$(cat "$d/status.txt")
+          if printf '%s' "$line" | grep -Eq '^relay gate: test exit=[0-9]{1,3} output_lines=[0-9]{1,7}$'; then
+            echo "$line leak_scan=$leak"
+          else
+            echo "relay gate: status withheld"
+          fi
+      - name: Encrypt verdict batch for report job (public key only)
+        id: pack
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          echo "tested=no" >> "$GITHUB_OUTPUT"
+          if pgrep -u gatebox >/dev/null 2>&1; then
+            sudo pkill -9 -u gatebox 2>/dev/null || true
+            echo "relay gate: stray sandbox process detected; refusing verdict pack"
+            exit 1
+          fi
+          rm -rf "$RUNNER_TEMP/handover" && mkdir -p "$RUNNER_TEMP/handover"
+          {
+            python3 -c 'import os,sys,tarfile
+          root=os.path.realpath(sys.argv[1])
+          with tarfile.open(sys.argv[2],"w:gz") as tf:
+              for dp,dns,fns in os.walk(root,followlinks=False):
+                  dns[:] = [x for x in sorted(dns) if not os.path.islink(os.path.join(dp,x))]
+                  for fn in sorted(fns):
+                      fp=os.path.join(dp,fn)
+                      if os.path.islink(fp) or not os.path.isfile(fp): continue
+                      rel=os.path.relpath(fp,root)
+                      if rel.startswith("..") or os.path.isabs(rel): continue
+                      tf.add(fp,arcname=rel,recursive=False)' "$d/gate-batch" "$d/verdict.tgz" &&
+            [ "$(wc -c < "$d/verdict.tgz")" -le 10000000 ] &&
+            [ -s "$RUNNER_TEMP/in/eph.pub" ] &&
+            openssl rand -out "$d/ck" 32 &&
+            openssl pkeyutl -encrypt -pubin -inkey "$RUNNER_TEMP/in/eph.pub" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$d/ck" -out "$d/wrap.bin" &&
+            openssl enc -aes-256-cbc -K "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$d/ck")" -iv "$(openssl rand -hex 16 | tee "$d/iv.hex")" -in "$d/verdict.tgz" -out "$d/verdict.cbc" &&
+            python3 -c 'import hashlib,hmac,os,struct,sys
+          ck=open(sys.argv[1],"rb").read(); wrap=open(sys.argv[2],"rb").read(); iv=bytes.fromhex(open(sys.argv[3]).read().strip()); c=open(sys.argv[4],"rb").read()
+          body=b"RGV1"+struct.pack(">H",len(wrap))+wrap+iv+c
+          tag=hmac.new(hashlib.sha256(b"relay-gate-verdict:"+ck).digest(), b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":verdict:"+body, hashlib.sha256).digest()
+          open(sys.argv[5],"wb").write(tag+body)' "$d/ck" "$d/wrap.bin" "$d/iv.hex" "$d/verdict.cbc" "$RUNNER_TEMP/handover/verdict.enc" &&
+            rm -f "$d/ck" "$d/verdict.tgz" "$d/verdict.cbc" "$d/wrap.bin" "$d/iv.hex"
+          } >/dev/null 2>&1 || { echo "relay gate: verdict hand-over failed"; exit 1; }
+          echo "tested=yes" >> "$GITHUB_OUTPUT"
+          echo "relay gate: verdicts handed over"
+      - name: Upload encrypted verdict batch (kept one day)
+        if: ${{ steps.pack.outputs.tested == 'yes' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4.6.2
+        with:
+          name: relay-gate-verdict-${{ github.run_id }}
+          path: ${{ runner.temp }}/handover/verdict.enc
+          retention-days: 1
+          if-no-files-found: error
+      - name: Fail when test failed (no detail)
+        run: |
+          set +x
+          rc=$(cat "$RUNNER_TEMP/relay/test.rc" 2>/dev/null || echo 1)
+          [ "$rc" = "0" ] || { echo "relay gate: test did not finish cleanly"; exit 1; }
+      - name: Remove everything on the runner
+        if: always()
+        run: |
+          set +x
+          shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/relay" "$RUNNER_TEMP/in" "$RUNNER_TEMP/handover"
+
+  report:
+    needs: [prepare, test]
+    if: ${{ always() && needs.prepare.outputs.ready == 'yes' && needs.test.outputs.tested == 'yes' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Check out cloak-v2 at exact prepare commit (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] || { echo "relay gate: bad base"; exit 1; }
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay gate: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha"
+          } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
+            || { echo "relay gate: setup failed"; exit 1; }
+          echo "relay gate: report checkout ready"
+      - name: Download encrypted verdict batch
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: relay-gate-verdict-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+      - name: Download wrapped ephemeral gate key
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093  # v4.3.0
+        with:
+          name: relay-gate-key-${{ github.run_id }}
+          path: ${{ runner.temp }}/in
+      - name: Verify HMAC, decrypt verdicts and report to Conductor
+        env:
+          PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
+          CONDUCTOR_URL: ${{ secrets.CONDUCTOR_URL }}
+          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+        run: |
+          set +x
+          umask 077
+          d="$RUNNER_TEMP/relay"
+          mkdir -p "$d/gate-batch"
+          h=$(printf '%s' "$CONDUCTOR_URL" | sed -E 's#^[a-z]+://##; s#/.*$##')
+          [ -n "$h" ] && echo "::add-mask::$h"
+          for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN; do
+            eval "val=\${$v}"; [ -n "$val" ] && echo "::add-mask::$val"
+          done
+          {
+            python3 -c 'import hashlib,hmac,os,sys
+          b=open(sys.argv[1],"rb").read(); len(b)>48 or sys.exit(1); tag,c=b[:32],b[32:]
+          k=hashlib.sha256(b"relay-gate-mac:"+os.environ["PASS"].encode()).digest()
+          want=hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":key:"+c,hashlib.sha256).digest()
+          hmac.compare_digest(tag,want) or sys.exit(1); open(sys.argv[2],"wb").write(c)' "$RUNNER_TEMP/in/eph.enc" "$d/eph.cbc" &&
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/eph.cbc" -out "$d/eph.key" &&
+            python3 -c 'import hashlib,hmac,os,struct,sys
+          b=open(sys.argv[1],"rb").read(); len(b)>64 or sys.exit(1); tag,body=b[:32],b[32:]
+          body.startswith(b"RGV1") or sys.exit(1)
+          n=struct.unpack(">H", body[4:6])[0]; wrap=body[6:6+n]; iv=body[6+n:22+n]; c=body[22+n:]
+          open(sys.argv[2],"wb").write(wrap); open(sys.argv[3],"wb").write(iv); open(sys.argv[4],"wb").write(c); open(sys.argv[5],"wb").write(tag); open(sys.argv[6],"wb").write(body)' "$RUNNER_TEMP/in/verdict.enc" "$d/wrap.bin" "$d/iv.bin" "$d/verdict.cbc" "$d/tag.bin" "$d/body.bin" &&
+            openssl pkeyutl -decrypt -inkey "$d/eph.key" -pkeyopt rsa_padding_mode:oaep -pkeyopt rsa_oaep_md:sha256 -in "$d/wrap.bin" -out "$d/ck" &&
+            python3 -c 'import hashlib,hmac,os,sys
+          ck=open(sys.argv[1],"rb").read(); tag=open(sys.argv[2],"rb").read(); body=open(sys.argv[3],"rb").read()
+          want=hmac.new(hashlib.sha256(b"relay-gate-verdict:"+ck).digest(), b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":verdict:"+body, hashlib.sha256).digest()
+          hmac.compare_digest(tag,want) or sys.exit(1)' "$d/ck" "$d/tag.bin" "$d/body.bin" &&
+            openssl enc -d -aes-256-cbc -K "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$d/ck")" -iv "$(python3 -c 'import sys; print(open(sys.argv[1],"rb").read().hex())' "$d/iv.bin")" -in "$d/verdict.cbc" -out "$d/verdict.tgz" &&
+            rm -f "$d/eph.key" "$d/ck" "$d/eph.cbc" "$d/wrap.bin" "$d/iv.bin" "$d/tag.bin" "$d/body.bin" &&
+            python3 -c 'import os,sys,tarfile
+          root=os.path.realpath(sys.argv[2])
+          with tarfile.open(sys.argv[1],"r:gz") as tf:
+              for m in tf.getmembers():
+                  if not m.isfile() or m.issym() or m.islnk(): sys.exit(1)
+                  dest=os.path.realpath(os.path.join(root,m.name))
+                  if not (dest.startswith(root+os.sep)): sys.exit(1)
+                  os.makedirs(os.path.dirname(dest),exist_ok=True)
+                  with tf.extractfile(m) as src, open(dest,"wb") as dst:
+                      dst.write(src.read())' "$d/verdict.tgz" "$d/gate-batch" &&
+            rm -f "$d/verdict.cbc" "$d/verdict.tgz" "$RUNNER_TEMP/in/verdict.enc"
+          } >/dev/null 2>&1 || { echo "relay gate: verdict decrypt failed"; exit 1; }
+          set +e
+          ( cd "$d/src" && env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH "$d/venv/bin/python" -B -m cloak_v2.run_worker \
+              --role gate --phase report --batch-dir "$d/gate-batch" ) > "$d/report.out" 2>&1
+          rc=$?
+          set -e
+          echo "$rc" > "$d/report.rc"
+          lines=$(wc -l < "$d/report.out" | tr -d ' ')
+          printf 'relay gate: report exit=%s output_lines=%s\n' "$rc" "$lines" > "$d/status.txt"
+          echo "relay gate: report finished"
+      - name: Scrubbed report status (gitleaks plus deny-list)
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          v=8.24.2
+          curl -fsSL -o "$d/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" >/dev/null 2>&1 \
+            && echo "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e  $d/gl.tgz" | sha256sum -c --quiet - >/dev/null 2>&1 \
+            && tar -xzf "$d/gl.tgz" -C "$d" gitleaks >/dev/null 2>&1 \
+            || { echo "relay gate: status withheld (scanner unavailable)"; exit 0; }
+          leak=clean
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/report.out" >/dev/null 2>&1 || leak=flagged
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay gate: status withheld"; exit 0; }
+          line=$(cat "$d/status.txt")
+          if printf '%s' "$line" | grep -Eq '^relay gate: report exit=[0-9]{1,3} output_lines=[0-9]{1,7}$'; then
+            echo "$line leak_scan=$leak"
+          else
+            echo "relay gate: status withheld"
+          fi
+      - name: Fail when report failed (no detail)
+        run: |
+          set +x
+          rc=$(cat "$RUNNER_TEMP/relay/report.rc" 2>/dev/null || echo 1)
+          [ "$rc" = "0" ] || { echo "relay gate: report did not finish cleanly"; exit 1; }
+      - name: Remove everything on the runner
+        if: always()
+        run: |
+          set +x
+          shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/relay" "$RUNNER_TEMP/in"
