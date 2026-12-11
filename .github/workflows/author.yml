@@ -134,6 +134,8 @@ jobs:
           LANE_JOBS: ${{ inputs.lane_jobs }}
           MAX_JOBS: ${{ inputs.max_jobs }}
           MINUTES: ${{ inputs.minutes }}
+          # RELAY_HARDENING=on (repo variable, default off): per-lane key scoping that fails closed
+          HARDEN: ${{ vars.RELAY_HARDENING }}
           # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_V2_API_KEY: ${{ secrets.GEMINI_V2_API_KEY }}
@@ -150,6 +152,8 @@ jobs:
         run: |
           set +x
           d="$RUNNER_TEMP/relay"
+          KEY_VARS="OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY \
+            CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
           for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY \
                    ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY \
                    OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
@@ -168,8 +172,31 @@ jobs:
             if [ -n "$1" ]; then args+=("--lanes=$1"); fi
             if [ -n "$LANE_JOBS" ]; then args+=("--lane-jobs=$LANE_JOBS"); fi
             if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
+            # least privilege (only with RELAY_HARDENING=on; off keeps the old full key set): a worker gets only its
+            # named lanes' key_env values (live-lanes.yaml) plus their provider adapter's env_names(). Fail closed: no
+            # lane named, or any named lane not found, refuses the entry instead of handing it every key.
+            local drop=() keep=""
+            if [ "$HARDEN" = "on" ]; then
+              if [ -z "$1" ]; then echo "relay author: key scope refused" > "$3"; echo 97 > "$4"; return 0; fi
+              keep=$(cd "$2" && "$d/venv/bin/python" -B -c 'import sys,yaml
+          from cloak_v2.providers import PROVIDERS
+          want=set(x for x in sys.argv[1].split(",") if x); ks=set(); seen=set()
+          for l in (yaml.safe_load(open("live-lanes.yaml")) or {}).get("lanes") or []:
+              if not isinstance(l,dict) or l.get("id") not in want: continue
+              seen.add(l.get("id"))
+              if l.get("key_env"): ks.add(str(l["key_env"]))
+              a=PROVIDERS.get(l.get("provider"))
+              if a: ks.update(str(x) for x in a.env_names() if x)
+              elif not l.get("key_env"): sys.exit(1)
+          # every named lane must be found; an empty set is then a keyless lane (e.g. kilo-free), not a lookup miss
+          sys.exit(1) if not want or seen != want else print("OK " + " ".join(sorted(ks)))' "$1" 2>/dev/null) || keep=""
+              case "$keep" in OK*) ;; *) echo "relay author: key scope refused" > "$3"; echo 97 > "$4"; return 0 ;; esac
+              for v in $KEY_VARS; do
+                case " $keep " in *" $v "*) ;; *) drop+=(-u "$v") ;; esac
+              done
+            fi
             set +e
-            ( cd "$2" && env -u GITHUB_STEP_SUMMARY "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
+            ( cd "$2" && env -u GITHUB_STEP_SUMMARY "${drop[@]}" "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
             r=$?
             set -e
             echo "$r" > "$4"
@@ -263,6 +290,9 @@ jobs:
         env:
           PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
           PUSH_CONFIGURED: ${{ secrets.CLOAK_V2_PUSH_KEY != '' && 'yes' || 'no' }}
+          HARDEN: ${{ vars.RELAY_HARDENING }}
+          JOB_ID: ${{ inputs.job_id }}
+          BASE_REF: ${{ inputs.base_ref }}
         run: |
           set +x
           umask 077
@@ -291,7 +321,20 @@ jobs:
             git add -A &&
             git diff --cached --binary --no-ext-diff --no-textconv HEAD > "$d/patch" &&
             [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] &&
-            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$RUNNER_TEMP/handover/patch.enc"
+            if [ "$HARDEN" = "on" ]; then
+              base_sha=$(git rev-parse --verify -q 'HEAD^{commit}') &&
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$d/patch.cbc" &&
+              # encrypt-then-MAC bound to this run: header = run id, job id, base ref, exact base commit; the tag covers
+              # header and ciphertext, so the push job refuses a file from another run, job or base
+              BASE_SHA="$base_sha" python3 -c 'import hashlib,hmac,os,sys,json
+          k=hashlib.sha256(b"relay-mac:"+os.environ["PASS"].encode()).digest(); c=open(sys.argv[1],"rb").read()
+          h=json.dumps({"run":os.environ["GITHUB_RUN_ID"],"job":os.environ["JOB_ID"],"base_ref":os.environ["BASE_REF"],"base_sha":os.environ["BASE_SHA"]},sort_keys=True,separators=(",",":")).encode()
+          m=len(h).to_bytes(2,"big")+h+c
+          open(sys.argv[2],"wb").write(hmac.new(k,m,hashlib.sha256).digest()+m)' "$d/patch.cbc" "$RUNNER_TEMP/handover/patch.enc" &&
+              rm -f "$d/patch.cbc"
+            else
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$RUNNER_TEMP/handover/patch.enc"
+            fi
           } >/dev/null 2>&1 || { echo "relay author: file changes discarded"; exit 0; }
           echo "patch=yes" >> "$GITHUB_OUTPUT"
           echo "relay author: file changes handed over"
@@ -345,6 +388,8 @@ jobs:
           PUSH_KEY: ${{ secrets.CLOAK_V2_PUSH_KEY }}
           PASS: ${{ secrets.RELAY_PATCH_PASSPHRASE }}
           BASE_REF: ${{ inputs.base_ref }}
+          HARDEN: ${{ vars.RELAY_HARDENING }}
+          JOB_ID: ${{ inputs.job_id }}
         run: |
           set +x
           umask 077
@@ -358,7 +403,24 @@ jobs:
           # 1. exactly one encrypted file of a sane size, decrypted to a plain patch outside any repo
           set -- "$RUNNER_TEMP"/in/*
           [ "$#" -eq 1 ] && [ -f "$1" ] && [ "$(wc -c < "$1")" -le 3000000 ] || fail
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$1" -out "$d/patch" >/dev/null 2>&1 || fail
+          # 1b. RELAY_HARDENING=on: verify the run-bound HMAC-SHA256 tag before decrypting anything (constant-time),
+          # then require the header to name this run, this job and this base ref; any mismatch fails closed
+          if [ "$HARDEN" = "on" ]; then
+            BASE_SHA=$(python3 -c 'import hashlib,hmac,os,sys,json,re
+          k=hashlib.sha256(b"relay-mac:"+os.environ["PASS"].encode()).digest(); b=open(sys.argv[1],"rb").read()
+          t,m=b[:32],b[32:]
+          ok=len(m)>2 and hmac.compare_digest(t,hmac.new(k,m,hashlib.sha256).digest())
+          ok or sys.exit(1)
+          n=int.from_bytes(m[:2],"big"); h=json.loads(m[2:2+n]); c=m[2+n:]
+          ok=(c and h.get("run")==os.environ["GITHUB_RUN_ID"] and h.get("job")==os.environ["JOB_ID"]
+              and h.get("base_ref")==os.environ["BASE_REF"] and re.fullmatch(r"[0-9a-f]{40}",str(h.get("base_sha",""))))
+          ok or sys.exit(1)
+          open(sys.argv[2],"wb").write(c); print(h["base_sha"])' "$1" "$d/patch.cbc" 2>/dev/null) || fail
+          else
+            BASE_SHA=""; cp "$1" "$d/patch.cbc" || fail
+          fi
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/patch.cbc" -out "$d/patch" >/dev/null 2>&1 || fail
+          rm -f "$d/patch.cbc"
           [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] || fail
           # 2. vet the patch as data before any git command reads it into a work tree
           mkdir "$d/vet" && cd "$d/vet" && g init --quiet . >/dev/null 2>&1 || fail
@@ -404,6 +466,10 @@ jobs:
             if [ "$BASE_REF" = "main" ]; then sha=$main
             else
               sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            if [ -n "$BASE_SHA" ]; then
+              # hardened: apply on the exact commit the patch was authored on; it must be main's history and match a pinned ref
+              { [ "$BASE_REF" = "main" ] || [ "$BASE_REF" = "$BASE_SHA" ]; } && g merge-base --is-ancestor "$BASE_SHA" "$main" && sha=$BASE_SHA
             fi &&
             g checkout --quiet --detach "$sha" &&
             g apply --index --whitespace=nowarn "$d/patch" &&
