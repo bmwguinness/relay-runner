@@ -107,6 +107,9 @@ jobs:
             [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay author: bad input"; exit 1; }
             [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay author: bad input"; exit 1; }
             open_sealed || { echo "relay author: sealed dispatch refused"; exit 1; }
+          else
+            # unsealed real jobs are refused on the public receiver; only the synthetic fence check may run unsealed
+            [ "$JOB_ID" = "fence" ] || { echo "relay author: unsealed real job refused"; exit 1; }
           fi
           # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
           bad() { echo "relay author: bad input"; exit 1; }
@@ -366,15 +369,17 @@ jobs:
             [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] &&
             if [ "$HARDEN" = "on" ]; then
               base_sha=$(git rev-parse --verify -q 'HEAD^{commit}') &&
-              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$d/patch.cbc" &&
-              # encrypt-then-MAC bound to this run: header = run id, job id, base ref, exact base commit; the tag covers
-              # header and ciphertext, so the push job refuses a file from another run, job or base
-              BASE_SHA="$base_sha" python3 -c 'import hashlib,hmac,os,sys,json
-          k=hashlib.sha256(b"relay-mac:"+os.environ["PASS"].encode()).digest(); c=open(sys.argv[1],"rb").read()
+              # encrypt header (run, job, base_ref, base_sha) TOGETHER with the patch so no job id or commit SHA is readable
+              # in the uploaded artifact; then compute a run-bound encrypt-then-MAC tag over the ciphertext
+              BASE_SHA="$base_sha" python3 -c 'import json,os,sys
           h=json.dumps({"run":os.environ["GITHUB_RUN_ID"],"job":os.environ["JOB_ID"],"base_ref":os.environ["BASE_REF"],"base_sha":os.environ["BASE_SHA"]},sort_keys=True,separators=(",",":")).encode()
-          m=len(h).to_bytes(2,"big")+h+c
-          open(sys.argv[2],"wb").write(hmac.new(k,m,hashlib.sha256).digest()+m)' "$d/patch.cbc" "$RUNNER_TEMP/handover/patch.enc" &&
-              rm -f "$d/patch.cbc"
+          open(sys.argv[2],"wb").write(len(h).to_bytes(2,"big")+h+open(sys.argv[1],"rb").read())' "$d/patch" "$d/bundle.bin" &&
+              openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/bundle.bin" -out "$d/bundle.cbc" &&
+              python3 -c 'import hashlib,hmac,os,sys
+          k=hashlib.sha256(b"relay-mac:"+os.environ["PASS"].encode()).digest(); c=open(sys.argv[1],"rb").read()
+          tag=hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":"+c,hashlib.sha256).digest()
+          open(sys.argv[2],"wb").write(tag+c)' "$d/bundle.cbc" "$RUNNER_TEMP/handover/patch.enc" &&
+              rm -f "$d/bundle.bin" "$d/bundle.cbc"
             else
               openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:PASS -in "$d/patch" -out "$RUNNER_TEMP/handover/patch.enc"
             fi
@@ -455,7 +460,7 @@ jobs:
             { IFS= read -r JOB_ID; IFS= read -r LANE; IFS= read -r LANE_JOBS; IFS= read -r MAX_JOBS; IFS= read -r MINUTES; } < "$RUNNER_TEMP/sealed.txt" || return 1
             rm -f "$RUNNER_TEMP/sealed.txt"
           }
-          if [ -n "$SEALED" ]; then open_sealed || { echo "relay author: patch not pushed"; exit 1; }; fi
+          [ -n "$SEALED" ] && open_sealed || { echo "relay author: patch not pushed"; exit 1; }
           # no repo-local or user-level git config, no hooks, no fsmonitor, on every git command here
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
           g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false -c commit.gpgsign=false "$@"; }
@@ -467,23 +472,29 @@ jobs:
           set -- "$RUNNER_TEMP"/in/*
           [ "$#" -eq 1 ] && [ -f "$1" ] && [ "$(wc -c < "$1")" -le 3000000 ] || fail
           # 1b. RELAY_HARDENING=on: verify the run-bound HMAC-SHA256 tag before decrypting anything (constant-time),
-          # then require the header to name this run, this job and this base ref; any mismatch fails closed
+          # then decrypt the encrypted header+patch bundle and require it to name this run, job, base_ref and commit
           if [ "$HARDEN" = "on" ]; then
-            BASE_SHA=$(python3 -c 'import hashlib,hmac,os,sys,json,re
+            python3 -c 'import hashlib,hmac,os,sys
           k=hashlib.sha256(b"relay-mac:"+os.environ["PASS"].encode()).digest(); b=open(sys.argv[1],"rb").read()
-          t,m=b[:32],b[32:]
-          ok=len(m)>2 and hmac.compare_digest(t,hmac.new(k,m,hashlib.sha256).digest())
-          ok or sys.exit(1)
-          n=int.from_bytes(m[:2],"big"); h=json.loads(m[2:2+n]); c=m[2+n:]
-          ok=(c and h.get("run")==os.environ["GITHUB_RUN_ID"] and h.get("job")==os.environ["JOB_ID"]
+          t,c=b[:32],b[32:]
+          len(c)>16 and hmac.compare_digest(t,hmac.new(k,b"run:"+os.environ["GITHUB_RUN_ID"].encode()+b":"+c,hashlib.sha256).digest()) or sys.exit(1)
+          open(sys.argv[2],"wb").write(c)' "$1" "$d/patch.cbc" 2>/dev/null || fail
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/patch.cbc" -out "$d/bundle.bin" >/dev/null 2>&1 || fail
+            rm -f "$d/patch.cbc"
+            BASE_SHA=$(python3 -c 'import json,os,re,sys
+          m=open(sys.argv[1],"rb").read()
+          len(m)>2 or sys.exit(1)
+          n=int.from_bytes(m[:2],"big"); h=json.loads(m[2:2+n]); p=m[2+n:]
+          ok=(p and h.get("run")==os.environ["GITHUB_RUN_ID"] and h.get("job")==os.environ["JOB_ID"]
               and h.get("base_ref")==os.environ["BASE_REF"] and re.fullmatch(r"[0-9a-f]{40}",str(h.get("base_sha",""))))
           ok or sys.exit(1)
-          open(sys.argv[2],"wb").write(c); print(h["base_sha"])' "$1" "$d/patch.cbc" 2>/dev/null) || fail
+          open(sys.argv[2],"wb").write(p); print(h["base_sha"])' "$d/bundle.bin" "$d/patch" 2>/dev/null) || fail
+            rm -f "$d/bundle.bin"
           else
             BASE_SHA=""; cp "$1" "$d/patch.cbc" || fail
+            openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/patch.cbc" -out "$d/patch" >/dev/null 2>&1 || fail
+            rm -f "$d/patch.cbc"
           fi
-          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -pass env:PASS -in "$d/patch.cbc" -out "$d/patch" >/dev/null 2>&1 || fail
-          rm -f "$d/patch.cbc"
           [ -s "$d/patch" ] && [ "$(wc -c < "$d/patch")" -le 2000000 ] || fail
           # 2. vet the patch as data before any git command reads it into a work tree
           mkdir "$d/vet" && cd "$d/vet" && g init --quiet . >/dev/null 2>&1 || fail
