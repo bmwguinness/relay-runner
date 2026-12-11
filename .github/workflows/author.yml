@@ -188,6 +188,7 @@ jobs:
           AUTHOR_YIELD_SLOTS: ${{ vars.AUTHOR_YIELD_SLOTS || '1' }}
           AUTHOR_NO_TIMEOUT_RETRY: ${{ vars.AUTHOR_NO_TIMEOUT_RETRY || 'on' }}
           AUTHOR_STALL_BREAK: ${{ vars.AUTHOR_STALL_BREAK || 'on' }}
+          AUTHOR_REASON_CODES: ${{ vars.AUTHOR_REASON_CODES || 'off' }}
           AUTHOR_JOB_SECONDS: ${{ vars.AUTHOR_JOB_SECONDS || '420' }}
           AUTHOR_MIN_START_SECONDS: ${{ vars.AUTHOR_MIN_START_SECONDS || '240' }}
           # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
