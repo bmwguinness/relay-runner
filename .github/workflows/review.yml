@@ -144,6 +144,8 @@ jobs:
           {
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
+            # Frozen v1-source holds the pinned base_sha (5f9cdc7f) for most queued jobs; without it worker.py cannot read base files or run patch_fit/git-apply checks.
+            g fetch --quiet --no-tags origin refs/heads/v1-source:refs/remotes/origin/v1-source &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
             if [ "$BASE_REF" = "main" ]; then sha=$main
             else
@@ -165,6 +167,8 @@ jobs:
           SEALED: ${{ inputs.sealed }}
           # RELAY_HARDENING=on (repo variable, default off): per-lane key scoping that fails closed
           HARDEN: ${{ vars.RELAY_HARDENING }}
+          REVIEW_JSON_REPAIR: ${{ vars.REVIEW_JSON_REPAIR || 'on' }}
+          REVIEW_LESSONS: ${{ vars.REVIEW_LESSONS || 'on' }}
           # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
           GEMINI_V2_API_KEY: ${{ secrets.GEMINI_V2_API_KEY }}
