@@ -7,7 +7,9 @@ name: gate
 #
 # THIS REPO IS PUBLIC. Strict isolation and privacy rules:
 #   - dispatch only; permissions: {} at workflow and job level; sealed-only dispatch (unsealed refused, fail closed)
-#   - base_ref is pinned (main or a full 40-hex commit on cloak-v2 main), resolved before any secret-bearing step
+#   - base_ref is pinned: a full 40-hex commit on cloak-v2 main, resolved ONCE by cloak-v2's autopilot (GITHUB_SHA) and
+#     sealed; 'main' or any other mutable ref is refused, so prepare, test and report all check out the SAME commit
+#     (JAR-11, Dot audit Dec 11 2026 P0), each verifying HEAD equals base_ref and that it is reachable from main
 #   - three separate jobs on separate runners:
 #       1) prepare: leases gate-ready jobs from Conductor (CONDUCTOR_RELAY_WORKER_TOKEN), encrypts gate-batch with
 #          RELAY_PATCH_PASSPHRASE + run-bound HMAC-SHA256 (domain 'prep'), uploads 1-day artifact; no lane/test code runs
@@ -26,7 +28,7 @@ on:
         required: false
         default: ""
       base_ref:
-        description: "cloak-v2 'main' or a full 40-hex commit on main to run the gate from"
+        description: "Full 40-hex cloak-v2 commit on main to run the gate from (JAR-11: branch names are refused)"
         required: true
       lane:
         description: "Must be empty (gate takes no lanes; kept so sealed dispatch has the shared shape)"
@@ -102,14 +104,14 @@ jobs:
           }
           if [ -n "$SEALED" ]; then
             [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay gate: bad input"; exit 1; }
-            [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay gate: bad input"; exit 1; }
+            [[ $BASE_REF =~ ^[0-9a-f]{40}$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay gate: bad input"; exit 1; }
             open_sealed || { echo "relay gate: sealed dispatch refused"; exit 1; }
           else
             echo "relay gate: unsealed dispatch refused"; exit 1
           fi
           bad() { echo "relay gate: bad input"; exit 1; }
           p_job='^[0-9]+(,[0-9]+){0,19}$'
-          p_ref='^(main|[0-9a-f]{40})$'
+          p_ref='^[0-9a-f]{40}$'
           p_max='^([1-9]|1[0-9]|20)$'
           p_min='^([1-9]|[12][0-9]|30)$'
           [[ $JOB_ID =~ $p_job ]] || bad
@@ -143,11 +145,10 @@ jobs:
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
-            g checkout --quiet --detach "$sha"
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
+            g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ]
           } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
           shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
           echo "relay gate: checked out"
@@ -291,7 +292,7 @@ jobs:
         run: |
           set +x
           umask 077
-          [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] || { echo "relay gate: bad base"; exit 1; }
+          [[ $BASE_REF =~ ^[0-9a-f]{40}$ ]] || { echo "relay gate: bad base"; exit 1; }
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
           d="$RUNNER_TEMP/relay"; mkdir -p "$d"
           printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
@@ -304,11 +305,10 @@ jobs:
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
-            g checkout --quiet --detach "$sha"
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
+            g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ]
           } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
           # Job bases live on v1-source (frozen 5f9cdc7), which a main-only clone does not contain.
           {
@@ -360,6 +360,8 @@ jobs:
           GATE_PY_SUITE: ${{ vars.GATE_PY_SUITE || 'off' }}
           GATE_DENY_AGENT_PATHS: ${{ vars.GATE_DENY_AGENT_PATHS || 'off' }}
           GATE_SANDBOX_USER: gatebox
+          # JAR-11 (Dot P0): every untrusted test command runs in an empty network namespace (loopback only)
+          GATE_SANDBOX_NET: none
         run: |
           set +x
           umask 077
@@ -367,6 +369,15 @@ jobs:
           mkdir -p "$d/gate-work"
           # Isolate untrusted patch tests under a dedicated unprivileged user; gate-batch stays 0700 owned by runner.
           id -u gatebox >/dev/null 2>&1 || sudo useradd --system --no-create-home --shell /bin/bash gatebox
+          # Network isolation preflight (fail closed): the sandbox user inside a fresh net namespace must NOT reach the
+          # internet, or no patch test runs at all.
+          sudo -n unshare --net -- setpriv --reuid=gatebox --regid=gatebox --init-groups --no-new-privs -- \
+            python3 -I -c 'import socket,sys
+          try:
+              socket.create_connection(("1.1.1.1",443),timeout=3)
+          except OSError:
+              sys.exit(0)
+          sys.exit(1)' >/dev/null 2>&1 || { sudo userdel gatebox 2>/dev/null || true; echo "relay gate: network isolation unavailable; refusing tests"; exit 1; }
           chmod 0711 "$RUNNER_TEMP" "$d"
           chmod 0700 "$RUNNER_TEMP/in" "$d/gate-batch"
           chmod -R a+rX "$d/src" "$d/venv"
@@ -480,7 +491,7 @@ jobs:
         run: |
           set +x
           umask 077
-          [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] || { echo "relay gate: bad base"; exit 1; }
+          [[ $BASE_REF =~ ^[0-9a-f]{40}$ ]] || { echo "relay gate: bad base"; exit 1; }
           export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
           d="$RUNNER_TEMP/relay"; mkdir -p "$d"
           printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
@@ -493,11 +504,10 @@ jobs:
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
-            g checkout --quiet --detach "$sha"
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
+            g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ]
           } >/dev/null 2>&1 || { echo "relay gate: checkout failed"; exit 1; }
           shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
           python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
