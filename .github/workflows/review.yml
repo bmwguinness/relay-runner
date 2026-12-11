@@ -1,0 +1,305 @@
+name: review
+# Smart Cloak 100% cloud (cloak-v2 #1694), cutover item b: runs cloak-v2's cloud QA REVIEW lane on a free GitHub-hosted
+# runner, off VM3. Reference copy of .github/workflows/review.yml in the PUBLIC repo bmwguinness/relay-runner.
+#
+# OFF BY DEFAULT: the job runs only when relay-runner's repository variable RELAY_REVIEW is exactly 'on'. Unset, empty or
+# anything else skips it, so syncing this file changes nothing until that variable is flipped in a flag window.
+#
+# THIS REPO IS PUBLIC. The same rules as author.yml, plus:
+#   - dispatch only; permissions: {} at workflow and job level; no artifact, no cache, no write key, no push job.
+#     A reviewer only reads rounds from the Conductor and posts a review verdict; it never changes a file.
+#   - base_ref is pinned (main or a full 40-hex commit on cloak-v2 main), resolved before any secret-bearing step.
+#   - inputs may come sealed (RELAY_DISPATCH_SEAL, same format as author.yml); lane_jobs must be empty for a reviewer.
+#   - the lane's output goes to a file on the runner and is never printed; only one fixed-shape status line is printed,
+#     after gitleaks and a deny-list.
+# Secrets (names only): the same as author.yml's author job, with no CLOAK_V2_PUSH_KEY and no RELAY_PATCH_PASSPHRASE:
+#   CLOAK_V2_DEPLOY_KEY (read-only deploy key), CONDUCTOR_URL, CONDUCTOR_RELAY_WORKER_TOKEN, optional RELAY_DISPATCH_SEAL,
+#   optional lane keys. No new secret is needed on relay-runner.
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "A job id or a comma-separated list of up to 20 job ids (empty when sealed is given); the relay token must name its jobs"
+        required: false
+        default: ""
+      base_ref:
+        description: "cloak-v2 'main' or a full 40-hex commit on main to run the lane from"
+        required: true
+      lane:
+        description: "Review lane id(s), comma-separated (empty: every lane with its key set)"
+        required: false
+        default: ""
+      lane_jobs:
+        description: "Must be empty (reviewers take no lane budget; kept so a sealed dispatch has the author shape)"
+        required: false
+        default: ""
+      max_jobs:
+        description: "Jobs before the worker stops (1 to 20)"
+        required: false
+        default: "1"
+      minutes:
+        description: "Minutes before the worker takes no new job (1 to 30)"
+        required: false
+        default: "10"
+      sealed:
+        description: "Opaque sealed dispatch (replaces job_id, lane, lane_jobs, max_jobs and minutes; needs RELAY_DISPATCH_SEAL)"
+        required: false
+        default: ""
+permissions: {}
+concurrency:
+  group: relay-review-${{ github.run_id }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash --noprofile --norc -e -o pipefail {0}
+jobs:
+  review:
+    # RELAY_REVIEW (relay-runner repository variable, default off): exactly 'on' runs the reviewer; anything else skips it
+    if: vars.RELAY_REVIEW == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions: {}
+    steps:
+      - name: Check configuration and inputs (fail closed)
+        env:
+          K1: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          K2: ${{ secrets.CONDUCTOR_URL }}
+          K3: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          BASE_REF: ${{ inputs.base_ref }}
+          LANE: ${{ inputs.lane }}
+          LANE_JOBS: ""
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          MINUTES: ${{ inputs.minutes }}
+          SEALED: ${{ inputs.sealed }}
+          SEAL: ${{ secrets.RELAY_DISPATCH_SEAL }}
+        run: |
+          set +x
+          umask 077
+          if [ -z "$K1" ] || [ -z "$K2" ] || [ -z "$K3" ]; then
+            echo "relay review: not configured"; exit 1
+          fi
+          # sealed dispatch: verify the HMAC tag (constant time), the expiry and base_ref before decrypting; the values go
+          # to a 0600 file on this runner only, never to the log, step env or GITHUB_ENV
+          open_sealed() {
+            [ -n "$SEAL" ] || return 1
+            SEAL="$SEAL" python3 -c 'import base64,hashlib,hmac,os,sys,subprocess,json,time
+          k=os.environ["SEAL"]; b=base64.b64decode(os.environ["SEALED"],validate=True); t,c=b[:32],b[32:]
+          len(c)>16 and hmac.compare_digest(t,hmac.new(hashlib.sha256(b"relay-seal:"+k.encode()).digest(),c,hashlib.sha256).digest()) or sys.exit(1)
+          p=subprocess.run(["openssl","enc","-d","-aes-256-cbc","-pbkdf2","-iter","100000","-pass","env:SEAL"],input=c,capture_output=True)
+          p.returncode==0 or sys.exit(1)
+          d=json.loads(p.stdout); isinstance(d,dict) or sys.exit(1)
+          int(d.get("exp",0))>time.time() and d.get("base_ref")==os.environ["BASE_REF"] or sys.exit(1)
+          v=[str(d.get(x) if d.get(x) is not None else "") for x in ("job_id","lane","lane_jobs","max_jobs","minutes")]
+          all("\n" not in x and "\0" not in x for x in v) or sys.exit(1)
+          sys.stdout.write("\n".join(v)+"\n")' > "$RUNNER_TEMP/sealed.txt" 2>/dev/null || return 1
+            { IFS= read -r JOB_ID; IFS= read -r LANE; IFS= read -r LANE_JOBS; IFS= read -r MAX_JOBS; IFS= read -r MINUTES; } < "$RUNNER_TEMP/sealed.txt" || return 1
+            rm -f "$RUNNER_TEMP/sealed.txt"
+          }
+          if [ -n "$SEALED" ]; then
+            [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay review: bad input"; exit 1; }
+            [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay review: bad input"; exit 1; }
+            open_sealed || { echo "relay review: sealed dispatch refused"; exit 1; }
+          fi
+          # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
+          bad() { echo "relay review: bad input"; exit 1; }
+          p_job='^[0-9]+(,[0-9]+){0,19}$'
+          p_ref='^(main|[0-9a-f]{40})$'
+          p_lane='^[a-z0-9._,-]{1,300}$'
+          p_max='^([1-9]|1[0-9]|20)$'
+          p_min='^([1-9]|[12][0-9]|30)$'
+          [[ $JOB_ID =~ $p_job ]] || bad
+          [[ $BASE_REF =~ $p_ref ]] || bad
+          [ -z "$LANE" ] || [[ $LANE =~ $p_lane ]] || bad
+          # a reviewer takes no lane budget (author-only); a non-empty one is refused
+          [ -z "$LANE_JOBS" ] || bad
+          [[ $MAX_JOBS =~ $p_max ]] || bad
+          [[ $MINUTES =~ $p_min ]] || bad
+          if [ -n "$SEALED" ]; then
+            d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+            printf 'JOB_ID=%q\nLANE=%q\nLANE_JOBS=%q\nMAX_JOBS=%q\nMINUTES=%q\n' "$JOB_ID" "$LANE" "$LANE_JOBS" "$MAX_JOBS" "$MINUTES" > "$d/dispatch.env"
+          fi
+          # the conductor host name is not a secret value GitHub knows to mask on its own once it is split up
+          h=$(printf '%s' "$K2" | sed -E 's#^[a-z]+://##; s#/.*$##')
+          [ -n "$h" ] && echo "::add-mask::$h"
+          echo "relay review: configured"
+      - name: Check out cloak-v2 at a pinned commit (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          BASE_REF: ${{ inputs.base_ref }}
+        run: |
+          set +x
+          umask 077
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          # GitHub's published ed25519 host key, pinned by fingerprint (no trust on first use)
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay review: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          {
+            g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
+            cd "$d/src" &&
+            main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
+            if [ "$BASE_REF" = "main" ]; then sha=$main
+            else
+              # a full commit id that exists in cloak-v2's main history, and nothing else
+              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
+            fi &&
+            g checkout --quiet --detach "$sha"
+          } >/dev/null 2>&1 || { echo "relay review: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          echo "relay review: checked out"
+      - name: Run the review lane (output stays on the runner)
+        env:
+          CONDUCTOR_URL: ${{ secrets.CONDUCTOR_URL }}
+          CONDUCTOR_WORKER_TOKEN: ${{ secrets.CONDUCTOR_RELAY_WORKER_TOKEN }}
+          JOB_ID: ${{ inputs.job_id }}
+          LANE: ${{ inputs.lane }}
+          MAX_JOBS: ${{ inputs.max_jobs }}
+          MINUTES: ${{ inputs.minutes }}
+          SEALED: ${{ inputs.sealed }}
+          # RELAY_HARDENING=on (repo variable, default off): per-lane key scoping that fails closed
+          HARDEN: ${{ vars.RELAY_HARDENING }}
+          # Lane keys: the same names cloak-v2's workers.yml passes. A missing one only means that lane is not offered.
+          OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+          GEMINI_V2_API_KEY: ${{ secrets.GEMINI_V2_API_KEY }}
+          GEMINI_DECISIONS_API_KEY: ${{ secrets.GEMINI_DECISIONS_API_KEY }}
+          ORCAROUTER_API_KEY: ${{ secrets.ORCAROUTER_API_KEY }}
+          NABH_API_KEY: ${{ secrets.NABH_API_KEY }}
+          GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+          CEREBRAS_API_KEY: ${{ secrets.CEREBRAS_API_KEY }}
+          NVIDIA_API_KEY: ${{ secrets.NVIDIA_API_KEY }}
+          COHERE_API_KEY: ${{ secrets.COHERE_API_KEY }}
+          OVH_AI_ENDPOINTS_ACCESS_TOKEN: ${{ secrets.OVH_AI_ENDPOINTS_ACCESS_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          set +x
+          if [ -n "$SEALED" ]; then . "$RUNNER_TEMP/relay/dispatch.env" || { echo "relay review: sealed dispatch refused"; exit 1; }; fi
+          d="$RUNNER_TEMP/relay"
+          KEY_VARS="OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY \
+            CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
+          for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY \
+                   ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY \
+                   OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID; do
+            eval "val=\${$v}"; [ -n "$val" ] && echo "::add-mask::$val"
+          done
+          python3 -m venv "$d/venv" >/dev/null 2>&1 && "$d/venv/bin/pip" install --quiet "pyyaml==6.0.3" >/dev/null 2>&1 \
+            || { echo "relay review: setup failed"; exit 1; }
+          cd "$d/src"
+          run_one() {  # $1 = lane entry ('' = every lane with a key), $2 = work tree, $3 = output file, $4 = exit-code file
+            local args=(--role review --source . --max-jobs "$MAX_JOBS" --minutes "$MINUTES") r
+            if [ -n "$1" ]; then args+=("--lanes=$1"); fi
+            if [ "$JOB_ID" != "fence" ]; then args+=("--jobs=$JOB_ID"); fi
+            # least privilege (only with RELAY_HARDENING=on; off keeps the old full key set): a worker gets only its
+            # named lanes' key_env values (live-lanes.yaml) plus their provider adapter's env_names(). Fail closed: no
+            # lane named, or any named lane not found, refuses the entry instead of handing it every key.
+            local drop=() keep=""
+            if [ "$HARDEN" = "on" ]; then
+              if [ -z "$1" ]; then echo "relay review: key scope refused" > "$3"; echo 97 > "$4"; return 0; fi
+              keep=$(cd "$2" && "$d/venv/bin/python" -B -c 'import sys,yaml
+          from cloak_v2.providers import PROVIDERS
+          from cloak_v2 import run_worker as _rw; shard_lane = _rw.shard_lane
+          import re
+          # shard entries (lane..2) look up the base lane keys
+          raw=[x for x in sys.argv[1].split(",") if x]
+          all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}",x) for x in raw) or sys.exit(1)
+          want=set(shard_lane(x) for x in raw); ks=set(); seen=set()
+          for l in (yaml.safe_load(open("live-lanes.yaml")) or {}).get("lanes") or []:
+              if not isinstance(l,dict) or l.get("id") not in want: continue
+              seen.add(l.get("id"))
+              if l.get("key_env"): ks.add(str(l["key_env"]))
+              a=PROVIDERS.get(l.get("provider"))
+              if a: ks.update(str(x) for x in a.env_names() if x)
+              elif not l.get("key_env"): sys.exit(1)
+          # every named lane must be found; an empty set is then a keyless lane (e.g. kilo-free), not a lookup miss
+          sys.exit(1) if not want or seen != want else print("OK " + " ".join(sorted(ks)))' "$1" 2>/dev/null) || keep=""
+              case "$keep" in OK*) ;; *) echo "relay review: key scope refused" > "$3"; echo 97 > "$4"; return 0 ;; esac
+              for v in $KEY_VARS; do
+                case " $keep " in *" $v "*) ;; *) drop+=(-u "$v") ;; esac
+              done
+            fi
+            set +e
+            ( cd "$2" && env -u GITHUB_STEP_SUMMARY "${drop[@]}" "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
+            r=$?
+            set -e
+            echo "$r" > "$4"
+          }
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          # one reviewer worker; it only reads rounds and posts review verdicts to the Conductor (never a file change)
+          n=1
+          run_one "$LANE" "$d/src" "$d/lane.1.out" "$d/lane.1.rc"
+          : > "$d/lane.out"
+          rc=0; failed=0
+          cat "$d/lane.1.out" >> "$d/lane.out" 2>/dev/null || true
+          r=$(cat "$d/lane.1.rc" 2>/dev/null || echo 1)
+          if [ "$r" != "0" ]; then rc=1; failed=1; fi
+          lines=$(wc -l < "$d/lane.out" | tr -d ' ')
+          echo "$rc" > "$d/lane.rc"
+          # One fixed-enum lease outcome per entry, from patterns only: no lane output text is ever printed.
+          # granted | empty[:reason] | refused:<http code>|step | error; one entry here.
+          lease_outcome() {  # $1 = one entry's output file
+            local f="$1" c
+            # The relay token can't read /v1/export, so the fence-extras note (HTTP 403) is expected noise, not the lease.
+            grep -v '^Fence extras could not be read' "$f" > "$f.lease" 2>/dev/null || true
+            f="$f.lease"
+            # authors print '<job> on <lane>'; reviewers print '<job> reviewed on <lane>: <verdict> ...'
+            if grep -Eq '^[0-9a-z-]+ (reviewed )?on [a-z0-9._-]+' "$f" 2>/dev/null; then echo granted; return; fi
+            c=$(grep -Eo 'HTTP 4[0-9]{2}' "$f" 2>/dev/null | head -n1 | grep -Eo '[0-9]{3}' || true)
+            if [ -n "$c" ]; then echo "refused:$c"; return; fi
+            if grep -q 'The Conductor refused' "$f" 2>/dev/null; then echo refused:step; return; fi
+            if grep -Eq 'Could not reach the Conductor|HTTP 5[0-9]{2}|No jobs taken|offer|Only trial-only' "$f" 2>/dev/null; then echo error; return; fi
+            if grep -q 'No job is waiting' "$f" 2>/dev/null; then
+              if grep -q 'every lane is blocked' "$f"; then echo empty:lane_blocked
+              elif grep -Eq "none of this worker.s lanes is in the Conductor" "$f"; then echo empty:lane_unknown
+              elif grep -Eq 'are protected or held' "$f"; then echo empty:protected_or_held
+              elif grep -q 'has instructions yet' "$f"; then echo empty:no_instructions
+              elif grep -q 'on the --jobs allowlist' "$f"; then echo empty:not_allowlisted
+              elif grep -q 'probably took the last one' "$f"; then echo empty:taken
+              elif grep -Eq 'no job is [A-Z]+\.' "$f"; then echo empty:no_job
+              else echo empty; fi
+              return
+            fi
+            echo error
+          }
+          lease=error; best=0
+          for ((k=1; k<=n; k++)); do
+            o=$(lease_outcome "$d/lane.$k.out")
+            case "$o" in granted) w=4;; refused*) w=3;; error) w=2;; *) w=1;; esac
+            if [ "$w" -gt "$best" ]; then best=$w; lease=$o; fi
+          done
+          printf 'relay review: lane exit=%s output_lines=%s entries=%s failed=%s lease=%s\n' "$rc" "$lines" "$n" "$failed" "$lease" > "$d/status.txt"
+          echo "relay review: lane finished"
+      - name: Scrubbed status (gitleaks plus deny-list; prints one line)
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          v=8.24.2
+          curl -fsSL -o "$d/gl.tgz" "https://github.com/gitleaks/gitleaks/releases/download/v$v/gitleaks_${v}_linux_x64.tar.gz" >/dev/null 2>&1 \
+            && echo "fa0500f6b7e41d28791ebc680f5dd9899cd42b58629218a5f041efa899151a8e  $d/gl.tgz" | sha256sum -c --quiet - >/dev/null 2>&1 \
+            && tar -xzf "$d/gl.tgz" -C "$d" gitleaks >/dev/null 2>&1 \
+            || { echo "relay review: status withheld (scanner unavailable)"; exit 0; }
+          leak=clean
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/lane.out" >/dev/null 2>&1 || leak=flagged
+          "$d/gitleaks" dir --no-banner --no-color --exit-code 3 --redact "$d/status.txt" >/dev/null 2>&1 || { echo "relay review: status withheld"; exit 0; }
+          line=$(cat "$d/status.txt")
+          # deny-list: the line may only be the fixed shape; anything else (paths, file names, diff or key markers) is withheld
+          if printf '%s' "$line" | grep -Eq '^relay review: lane exit=[0-9]{1,3} output_lines=[0-9]{1,7}( entries=[0-9]{1,3} failed=[0-9]{1,3})?( lease=(granted|empty(:[a-z_]{1,20})?|refused:([0-9]{3}|step)|error))?$'; then
+            echo "$line leak_scan=$leak"
+          else
+            echo "relay review: status withheld"
+          fi
+      - name: Fail the run when the lane failed (no detail)
+        run: |
+          set +x
+          rc=$(cat "$RUNNER_TEMP/relay/lane.rc" 2>/dev/null || echo 1)
+          [ "$rc" = "0" ] || { echo "relay review: lane did not finish cleanly"; exit 1; }
+      - name: Remove everything on the runner
+        if: always()
+        run: |
+          set +x
+          shred -u "$RUNNER_TEMP/relay/dk" 2>/dev/null || true
+          rm -rf "$RUNNER_TEMP/relay"
