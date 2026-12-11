@@ -100,6 +100,8 @@ jobs:
             [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay review: bad input"; exit 1; }
             [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay review: bad input"; exit 1; }
             open_sealed || { echo "relay review: sealed dispatch refused"; exit 1; }
+          else
+            echo "relay review: unsealed dispatch refused"; exit 1
           fi
           # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
           bad() { echo "relay review: bad input"; exit 1; }
