@@ -23,7 +23,7 @@ on:
         required: false
         default: ""
       base_ref:
-        description: "cloak-v2 'main' or a full 40-hex commit on main to run the lane from"
+        description: "Full 40-hex cloak-v2 commit on main to run the lane from (branch names are refused)"
         required: true
       lane:
         description: "Review lane id(s), comma-separated (empty: every lane with its key set)"
@@ -98,15 +98,15 @@ jobs:
           }
           if [ -n "$SEALED" ]; then
             [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay review: bad input"; exit 1; }
-            [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay review: bad input"; exit 1; }
+            [[ $BASE_REF =~ ^[0-9a-f]{40}$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay review: bad input"; exit 1; }
             open_sealed || { echo "relay review: sealed dispatch refused"; exit 1; }
           else
             echo "relay review: unsealed dispatch refused"; exit 1
           fi
           # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
           bad() { echo "relay review: bad input"; exit 1; }
-          p_job='^[0-9]+(,[0-9]+){0,19}$'
-          p_ref='^(main|[0-9a-f]{40})$'
+          p_job='^([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})(,([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})){0,19}$'
+          p_ref='^[0-9a-f]{40}$'
           p_lane='^[a-z0-9._,-]{1,300}$'
           p_max='^([1-9]|1[0-9]|20)$'
           p_min='^([1-9]|[12][0-9]|30)$'
@@ -147,12 +147,10 @@ jobs:
             # Frozen v1-source holds the pinned base_sha (5f9cdc7f) for most queued jobs; without it worker.py cannot read base files or run patch_fit/git-apply checks.
             g fetch --quiet --no-tags origin refs/heads/v1-source:refs/remotes/origin/v1-source &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              # a full commit id that exists in cloak-v2's main history, and nothing else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
-            g checkout --quiet --detach "$sha"
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
+            g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ]
           } >/dev/null 2>&1 || { echo "relay review: checkout failed"; exit 1; }
           shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
           echo "relay review: checked out"

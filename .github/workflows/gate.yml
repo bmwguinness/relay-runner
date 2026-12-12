@@ -110,7 +110,7 @@ jobs:
             echo "relay gate: unsealed dispatch refused"; exit 1
           fi
           bad() { echo "relay gate: bad input"; exit 1; }
-          p_job='^[0-9]+(,[0-9]+){0,19}$'
+          p_job='^([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})(,([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})){0,19}$'
           p_ref='^[0-9a-f]{40}$'
           p_max='^([1-9]|1[0-9]|20)$'
           p_min='^([1-9]|[12][0-9]|30)$'

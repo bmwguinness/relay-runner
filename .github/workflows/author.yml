@@ -30,7 +30,7 @@ on:
         required: false
         default: ""
       base_ref:
-        description: "cloak-v2 'main' or a full 40-hex commit on main to run the lane from"
+        description: "Full 40-hex cloak-v2 commit on main to run the lane from (branch names are refused)"
         required: true
       lane:
         description: "Author lane id(s), comma-separated (empty: every lane with its key set)"
@@ -105,7 +105,7 @@ jobs:
           }
           if [ -n "$SEALED" ]; then
             [ -z "$JOB_ID" ] && [ -z "$LANE" ] && [ -z "$LANE_JOBS" ] || { echo "relay author: bad input"; exit 1; }
-            [[ $BASE_REF =~ ^(main|[0-9a-f]{40})$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay author: bad input"; exit 1; }
+            [[ $BASE_REF =~ ^[0-9a-f]{40}$ ]] && [ "${#SEALED}" -le 8000 ] || { echo "relay author: bad input"; exit 1; }
             open_sealed || { echo "relay author: sealed dispatch refused"; exit 1; }
           else
             # unsealed real jobs are refused on the public receiver; only the synthetic fence check may run unsealed
@@ -113,8 +113,8 @@ jobs:
           fi
           # [[ =~ ]] matches the whole value (a newline cannot hide a second line); empty optional values are skipped
           bad() { echo "relay author: bad input"; exit 1; }
-          p_job='^(fence|[0-9]+(,[0-9]+){0,19})$'
-          p_ref='^(main|[0-9a-f]{40})$'
+          p_job='^(fence|([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})(,([0-9]+|co-[0-9]{8}-[0-9]{6}-[0-9a-f]{4})){0,19})$'
+          p_ref='^[0-9a-f]{40}$'
           p_lane='^[a-z0-9._,-]{1,300}$'
           p_budget='^[0-9a-z._,:{}" -]{1,600}$'
           p_max='^([1-9]|1[0-9]|20)$'
@@ -155,12 +155,10 @@ jobs:
             # Frozen v1-source holds the pinned base_sha (5f9cdc7f) for most queued jobs; without it worker.py cannot read base files or run patch_fit/git-apply checks.
             g fetch --quiet --no-tags origin refs/heads/v1-source:refs/remotes/origin/v1-source &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              # a full commit id that exists in cloak-v2's main history, and nothing else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
-            g checkout --quiet --detach "$sha"
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
+            g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ]
           } >/dev/null 2>&1 || { echo "relay author: checkout failed"; exit 1; }
           shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
           echo "relay author: checked out"
@@ -180,6 +178,9 @@ jobs:
           AUTHOR_EDIT_BLOCKS: ${{ vars.AUTHOR_EDIT_BLOCKS || 'on' }}
           AUTHOR_EDIT_CONTINUE: ${{ vars.AUTHOR_EDIT_CONTINUE || 'on' }}
           EDIT_BLOCKS_LOOSE_MATCH: ${{ vars.EDIT_BLOCKS_LOOSE_MATCH || 'on' }}
+          # PR 2 (Genius Cloak 09): default OFF here too until the cloak-v2 canary passes (relay repo variables are separate).
+          GC_QA_01_NORMALIZE: ${{ vars.GC_QA_01_NORMALIZE || 'off' }}
+          EDIT_FORMAT_FIT: ${{ vars.EDIT_FORMAT_FIT || 'off' }}
           AUTHOR_DIFF_TOLERANT: ${{ vars.AUTHOR_DIFF_TOLERANT || '1' }}
           AUTHOR_GIT_APPLY_CHECK: ${{ vars.AUTHOR_GIT_APPLY_CHECK || 'on' }}
           AUTHOR_VALID_CHECKPOINT: ${{ vars.AUTHOR_VALID_CHECKPOINT || 'on' }}
@@ -438,7 +439,7 @@ jobs:
           BASE_REF: ${{ inputs.base_ref }}
         run: |
           set +x
-          p_ref='^(main|[0-9a-f]{40})$'
+          p_ref='^[0-9a-f]{40}$'
           if [ -z "$K1" ] || [ -z "$K2" ] || ! [[ $BASE_REF =~ $p_ref ]]; then
             echo "relay author: not configured"; exit 1
           fi
@@ -554,15 +555,14 @@ jobs:
             g clone --quiet --no-tags --single-branch --branch main git@github.com:bmwguinness/cloak-v2.git "$d/src" &&
             cd "$d/src" &&
             main=$(g rev-parse --verify -q 'origin/main^{commit}') &&
-            if [ "$BASE_REF" = "main" ]; then sha=$main
-            else
-              sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && g merge-base --is-ancestor "$sha" "$main"
-            fi &&
+            sha=$(g rev-parse --verify -q "${BASE_REF}^{commit}") && [ "$sha" = "$BASE_REF" ] &&
+            g merge-base --is-ancestor "$sha" "$main" &&
             if [ -n "$BASE_SHA" ]; then
-              # hardened: apply on the exact commit the patch was authored on; it must be main's history and match a pinned ref
-              { [ "$BASE_REF" = "main" ] || [ "$BASE_REF" = "$BASE_SHA" ]; } && g merge-base --is-ancestor "$BASE_SHA" "$main" && sha=$BASE_SHA
+              # hardened: apply on the exact commit the patch was authored on; it must match the pinned 40-hex base_ref
+              [ "$BASE_REF" = "$BASE_SHA" ] && g merge-base --is-ancestor "$BASE_SHA" "$main" && sha=$BASE_SHA
             fi &&
             g checkout --quiet --detach "$sha" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$BASE_REF" ] &&
             g apply --index --whitespace=nowarn "$d/patch" &&
             g -c user.name="relay-runner" -c user.email="relay-runner@users.noreply.github.com" commit --quiet --no-verify -m "relay author patch ${GITHUB_RUN_ID}" &&
             g push --quiet git@github.com:bmwguinness/cloak-v2.git "HEAD:refs/heads/$br"
