@@ -6,6 +6,7 @@ name: ci
 #   - read-only deploy key is used in the checkout step only and shredded before any test code runs
 #   - tests run with an empty environment of secrets; ALL test output stays on the runner
 #   - the log shows one fixed-shape line: exit code and line count. No artifacts are uploaded.
+run-name: ci ${{ inputs.sha }}
 on:
   workflow_dispatch:
     inputs:
