@@ -1,0 +1,77 @@
+name: ci
+# Public non-secret CI lane for cloak-v2 (Smart Cloak 100% cloud, #1694; Eric Dec 13: non-secret runners go to GitHub public).
+# THIS REPO IS PUBLIC. Runs cloak-v2's `sh run_tests.sh` at one pinned commit on a free GitHub-hosted runner.
+#   - dispatch only, permissions: {} ; gated on relay variable RELAY_CI == 'on'
+#   - inputs are only a 40-hex sha and a PR number (no private text)
+#   - read-only deploy key is used in the checkout step only and shredded before any test code runs
+#   - tests run with an empty environment of secrets; ALL test output stays on the runner
+#   - the log shows one fixed-shape line: exit code and line count. No artifacts are uploaded.
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: "Full 40-hex cloak-v2 commit"
+        required: true
+      pr:
+        description: "cloak-v2 PR number (digits) or 0 for main"
+        required: true
+        default: "0"
+permissions: {}
+concurrency:
+  group: relay-ci-${{ inputs.sha }}
+  cancel-in-progress: false
+defaults:
+  run:
+    shell: bash --noprofile --norc -e -o pipefail {0}
+jobs:
+  test:
+    if: vars.RELAY_CI == 'on'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions: {}
+    steps:
+      - name: Check out cloak-v2 at the pinned commit (read-only deploy key)
+        env:
+          DEPLOY_KEY: ${{ secrets.CLOAK_V2_DEPLOY_KEY }}
+          SHA: ${{ inputs.sha }}
+          PR: ${{ inputs.pr }}
+        run: |
+          set +x
+          umask 077
+          [[ $SHA =~ ^[0-9a-f]{40}$ ]] || { echo "relay ci: bad sha"; exit 1; }
+          [[ $PR =~ ^[0-9]{1,6}$ ]] || { echo "relay ci: bad pr"; exit 1; }
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null
+          d="$RUNNER_TEMP/relay"; mkdir -p "$d"
+          printf '%s\n' "$DEPLOY_KEY" > "$d/dk"; chmod 600 "$d/dk"
+          ssh-keyscan -t ed25519 github.com > "$d/kh" 2>/dev/null
+          fp=$(ssh-keygen -lf "$d/kh" | awk '{print $2}')
+          [ "$fp" = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU" ] || { echo "relay ci: checkout failed"; exit 1; }
+          export GIT_SSH_COMMAND="ssh -i $d/dk -o IdentitiesOnly=yes -o UserKnownHostsFile=$d/kh -o StrictHostKeyChecking=yes -o BatchMode=yes -q"
+          g() { git -c core.hooksPath=/dev/null -c core.fsmonitor=false "$@"; }
+          if [ "$PR" = "0" ]; then ref=refs/heads/main; else ref="refs/pull/$PR/head"; fi
+          {
+            g init --quiet "$d/src" && cd "$d/src" &&
+            g remote add origin git@github.com:bmwguinness/cloak-v2.git &&
+            g fetch --quiet --no-tags origin "+$ref:refs/remotes/origin/target" +refs/heads/main:refs/remotes/origin/main &&
+            [ "$(g rev-parse --verify -q 'refs/remotes/origin/target^{commit}')" = "$SHA" ] &&
+            g checkout --quiet --detach "$SHA" &&
+            [ "$(g rev-parse --verify -q 'HEAD^{commit}')" = "$SHA" ]
+          } >/dev/null 2>&1 || { shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"; echo "relay ci: checkout failed"; exit 1; }
+          shred -u "$d/dk" 2>/dev/null || rm -f "$d/dk"
+          rm -f "$d/kh"
+          g -C "$d/src" remote remove origin >/dev/null 2>&1 || true
+          echo "relay ci: checkout ready"
+      - name: Run tests (no secrets; output stays on the runner)
+        env:
+          GITHUB_TOKEN: ""
+        run: |
+          set +x
+          d="$RUNNER_TEMP/relay"
+          set +e
+          ( cd "$d/src" && env -u GITHUB_STEP_SUMMARY -u GITHUB_OUTPUT -u GITHUB_ENV -u GITHUB_PATH -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_RESULTS_URL sh run_tests.sh ) > "$d/test.out" 2>&1 < /dev/null
+          rc=$?
+          set -e
+          lines=$(wc -l < "$d/test.out" | tr -d ' ')
+          printf 'relay ci: exit=%s output_lines=%s\n' "$rc" "$lines"
+          rm -rf "$d"
+          [ "$rc" = "0" ] || exit 1
