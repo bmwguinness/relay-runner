@@ -117,6 +117,7 @@ jobs:
 
           deleted_artifacts = 0
           skipped_artifacts = 0
+          failed_artifacts = 0
           seen_arts = set()
           failed_arts = set()
           page = 1
@@ -150,6 +151,7 @@ jobs:
                       deleted_artifacts += 1
                       deleted_this_page += 1
                   else:
+                      failed_artifacts += 1
                       failed_arts.add(aid)
               if deleted_this_page == 0:
                   if len(arts) < 100:
@@ -159,6 +161,9 @@ jobs:
           print(
               f"relay cleanup: keep_hours={keep_hours} "
               f"deleted_runs={deleted_runs} skipped_runs={skipped_runs} failed_runs={failed_runs} "
-              f"deleted_artifacts={deleted_artifacts} skipped_artifacts={skipped_artifacts}"
+              f"deleted_artifacts={deleted_artifacts} skipped_artifacts={skipped_artifacts} "
+              f"failed_artifacts={failed_artifacts}"
           )
+          if failed_runs or failed_artifacts:
+              sys.exit(1)
           PY
