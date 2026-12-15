@@ -177,6 +177,7 @@ jobs:
           # Author quality & time-budget flags already live on cloak-v2 workers.yml (overrideable via relay-runner vars).
           AUTHOR_EDIT_BLOCKS: ${{ vars.AUTHOR_EDIT_BLOCKS || 'on' }}
           AUTHOR_EDIT_CONTINUE: ${{ vars.AUTHOR_EDIT_CONTINUE || 'on' }}
+          EDIT_CONTINUE_ON_UNCLOSED: ${{ vars.EDIT_CONTINUE_ON_UNCLOSED || 'off' }}
           EDIT_BLOCKS_LOOSE_MATCH: ${{ vars.EDIT_BLOCKS_LOOSE_MATCH || 'on' }}
           # PR 2 (Genius Cloak 09): default OFF here too until the cloak-v2 canary passes (relay repo variables are separate).
           GC_QA_01_NORMALIZE: ${{ vars.GC_QA_01_NORMALIZE || 'off' }}
