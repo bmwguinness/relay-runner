@@ -179,6 +179,8 @@ jobs:
           AUTHOR_EDIT_CONTINUE: ${{ vars.AUTHOR_EDIT_CONTINUE || 'on' }}
           EDIT_CONTINUE_ON_UNCLOSED: ${{ vars.EDIT_CONTINUE_ON_UNCLOSED || 'off' }}
           AUTHOR_RESUME_FINALIZE: ${{ vars.AUTHOR_RESUME_FINALIZE || 'off' }}
+          # Closed diagnostics are saved only in the authenticated handback event, never printed here.
+          AUTHOR_FINALIZE_RECEIPT: ${{ vars.AUTHOR_FINALIZE_RECEIPT || 'off' }}
           EDIT_BLOCKS_LOOSE_MATCH: ${{ vars.EDIT_BLOCKS_LOOSE_MATCH || 'on' }}
           # PR 2 (Genius Cloak 09): default OFF here too until the cloak-v2 canary passes (relay repo variables are separate).
           GC_QA_01_NORMALIZE: ${{ vars.GC_QA_01_NORMALIZE || 'off' }}
