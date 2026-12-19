@@ -214,6 +214,12 @@ jobs:
           set +x
           if [ -n "$SEALED" ]; then . "$RUNNER_TEMP/relay/dispatch.env" || { echo "relay author: sealed dispatch refused"; exit 1; }; fi
           d="$RUNNER_TEMP/relay"
+          # Keep workflow control files and runner service credentials out of both lane child processes.
+          relay_child_unset=(
+            -u GITHUB_ENV -u GITHUB_OUTPUT -u GITHUB_PATH -u GITHUB_STATE -u GITHUB_STEP_SUMMARY
+            -u ACTIONS_RUNTIME_TOKEN -u ACTIONS_RUNTIME_URL -u ACTIONS_RESULTS_URL -u ACTIONS_CACHE_URL
+            -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u ACTIONS_ID_TOKEN_REQUEST_URL -u GITHUB_TOKEN -u GH_TOKEN
+          )
           KEY_VARS="OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY ORCAROUTER_API_KEY NABH_API_KEY GROQ_API_KEY \
             CEREBRAS_API_KEY NVIDIA_API_KEY COHERE_API_KEY OVH_AI_ENDPOINTS_ACCESS_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID"
           for v in CONDUCTOR_URL CONDUCTOR_WORKER_TOKEN OPENROUTER_API_KEY GEMINI_V2_API_KEY GEMINI_DECISIONS_API_KEY \
@@ -240,7 +246,7 @@ jobs:
             local drop=() keep=""
             if [ "$HARDEN" = "on" ]; then
               if [ -z "$1" ]; then echo "relay author: key scope refused" > "$3"; echo 97 > "$4"; return 0; fi
-              keep=$(cd "$2" && "$d/venv/bin/python" -B -c 'import sys,yaml
+              keep=$(cd "$2" && env "${relay_child_unset[@]}" "$d/venv/bin/python" -B -c 'import sys,yaml
           from cloak_v2.providers import PROVIDERS
           from cloak_v2 import run_worker as _rw; shard_lane = _rw.shard_lane
           import re
@@ -263,7 +269,7 @@ jobs:
               done
             fi
             set +e
-            ( cd "$2" && env -u GITHUB_STEP_SUMMARY "${drop[@]}" "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
+            ( cd "$2" && env "${relay_child_unset[@]}" "${drop[@]}" "$d/venv/bin/python" -B -m cloak_v2.run_worker "${args[@]}" ) > "$3" 2>&1
             r=$?
             set -e
             echo "$r" > "$4"
