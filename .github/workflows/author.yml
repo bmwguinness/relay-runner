@@ -194,6 +194,12 @@ jobs:
           AUTHOR_NO_TIMEOUT_RETRY: ${{ vars.AUTHOR_NO_TIMEOUT_RETRY || 'on' }}
           AUTHOR_STALL_BREAK: ${{ vars.AUTHOR_STALL_BREAK || 'on' }}
           AUTHOR_REASON_CODES: ${{ vars.AUTHOR_REASON_CODES || 'off' }}
+          # Default off. FOGE author flags. Relay repo variables are separate from cloak-v2.
+          AUTHOR_FILE_CONTEXT: ${{ vars.AUTHOR_FILE_CONTEXT || 'off' }}
+          AUTHOR_NOTEST_NAMED: ${{ vars.AUTHOR_NOTEST_NAMED || 'off' }}
+          AUTHOR_DELIVERABLES: ${{ vars.AUTHOR_DELIVERABLES || 'off' }}
+          AUTHOR_FILE_CONTEXT_CUT: ${{ vars.AUTHOR_FILE_CONTEXT_CUT || 'off' }}
+          AUTHOR_FAILFIRST_RUN: ${{ vars.AUTHOR_FAILFIRST_RUN || 'off' }}
           AUTHOR_JOB_SECONDS: ${{ vars.AUTHOR_JOB_SECONDS || '420' }}
           AUTHOR_MIN_START_SECONDS: ${{ vars.AUTHOR_MIN_START_SECONDS || '240' }}
           OPENROUTER_SLOT_STAGGER: ${{ vars.OPENROUTER_SLOT_STAGGER || 'off' }}
